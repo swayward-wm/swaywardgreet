@@ -26,7 +26,7 @@ use smithay_client_toolkit::seat::keyboard::{
 };
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::seat::pointer::{
-    PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT,
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -38,6 +38,7 @@ use smithay_client_toolkit::shell::xdg::window::{
 };
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::WaylandSurface as _;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use swayward_ui::animation::{Animation, Clock};
 use swayward_ui::config::Animations;
@@ -288,12 +289,58 @@ fn repeats(keysym: Keysym) -> bool {
     )
 }
 
+/// Pointer handle supporting both `wp-cursor-shape-v1` and `wl_cursor_theme` fallback.
+enum PointerDevice {
+    /// Preferred: `ThemedPointer` uses `wp-cursor-shape-v1` when advertised and automatically
+    /// falls back to `wl_cursor_theme` over `wl_shm` when absent.
+    Themed(ThemedPointer),
+    /// Fallback when `wl_shm` is unavailable.
+    Plain {
+        pointer: wl_pointer::WlPointer,
+        cursor_shape: Option<WpCursorShapeDeviceV1>,
+    },
+}
+
+impl PointerDevice {
+    fn wl_pointer(&self) -> &wl_pointer::WlPointer {
+        match self {
+            Self::Themed(t) => t.pointer(),
+            Self::Plain { pointer, .. } => pointer,
+        }
+    }
+
+    fn release(self) {
+        match self {
+            Self::Themed(t) => drop(t),
+            Self::Plain {
+                pointer,
+                cursor_shape,
+            } => {
+                if let Some(dev) = cursor_shape {
+                    dev.destroy();
+                }
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            }
+        }
+    }
+}
+
+/// Map our logical [`CursorKind`] to an xcursor / cursor-shape [`CursorIcon`].
+fn cursor_kind_to_icon(kind: CursorKind) -> CursorIcon {
+    match kind {
+        CursorKind::Default => CursorIcon::Default,
+        CursorKind::Pointer => CursorIcon::Pointer,
+        CursorKind::Text => CursorIcon::Text,
+    }
+}
+
 /// Per-seat input devices and pointer tracking state.
 struct SeatInput {
     seat: wl_seat::WlSeat,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
-    cursor_shape: Option<WpCursorShapeDeviceV1>,
+    pointer: Option<PointerDevice>,
     keys: KeyboardState,
     repeat: Repeater,
     pointer_surface: Option<wl_surface::WlSurface>,
@@ -318,13 +365,8 @@ impl SeatInput {
         self.pointer_surface = None;
         self.pointer_enter_serial = None;
         self.last_cursor_kind = None;
-        if let Some(dev) = self.cursor_shape.take() {
-            dev.destroy();
-        }
         if let Some(pointer) = self.pointer.take() {
-            if pointer.version() >= 3 {
-                pointer.release();
-            }
+            pointer.release();
         }
     }
 }
@@ -337,6 +379,7 @@ pub struct App {
     compositor: CompositorState,
     outputs: OutputState,
     seats: SeatState,
+    shm: Option<Shm>,
     layer_shell: Option<LayerShell>,
     _xdg_shell: Option<XdgShell>,
     shell_mode: EffectiveShell,
@@ -530,7 +573,18 @@ pub fn run(cli: &Cli) -> ExitCode {
     }
 }
 
+/// Block `SIGINT` and `SIGTERM` via `calloop::signals::Signals` before any worker or Mesa thread
+/// is spawned so every child thread inherits the blocked signal mask and signals are delivered
+/// solely to the calloop event loop.
+fn setup_signals() -> anyhow::Result<Signals> {
+    Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("signal handler")
+}
+
 fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
+    // CRITICAL: install signal mask BEFORE spawning any thread (Mesa EGL/GLES, greetd worker,
+    // power-action threads) so SIGINT/SIGTERM are never delivered to an unmasked worker thread.
+    let signals = setup_signals()?;
+
     let (config, config_banner, watched_files) = load_config_with_files(&cli.config);
 
     let discovered_users = users::discover(config.user.show_users);
@@ -612,8 +666,7 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
         })
         .map_err(|e| anyhow::anyhow!("insert power channel: {}", e.error))?;
 
-    // Clean exit on SIGINT / SIGTERM.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("signal handler")?;
+    // Clean exit on SIGINT / SIGTERM (signals were already blocked before spawning any thread).
     let preview_flag = cli.preview;
     handle
         .insert_source(signals, move |event, _, app| {
@@ -638,6 +691,7 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
         compositor,
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
+        shm: Shm::bind(&globals, &qh).ok(),
         layer_shell,
         _xdg_shell: xdg_shell,
         shell_mode,
@@ -1206,7 +1260,6 @@ impl App {
                     seat: seat.clone(),
                     keyboard: None,
                     pointer: None,
-                    cursor_shape: None,
                     keys: KeyboardState::default(),
                     repeat: Repeater::default(),
                     pointer_surface: None,
@@ -1351,10 +1404,11 @@ impl App {
             .map(|s| s.layout.cursor_kind(Point::from(pos)))
             .unwrap_or(CursorKind::Default);
 
+        let conn = self.conn.clone();
         let Some(input) = self
             .inputs
             .iter_mut()
-            .find(|i| i.pointer.as_ref() == Some(pointer))
+            .find(|i| i.pointer.as_ref().map(PointerDevice::wl_pointer) == Some(pointer))
         else {
             return;
         };
@@ -1363,7 +1417,15 @@ impl App {
         };
         if hide_cursor {
             if force {
-                pointer.set_cursor(serial, None, 0, 0);
+                match input.pointer.as_ref() {
+                    Some(PointerDevice::Themed(themed)) => {
+                        let _ = themed.hide_cursor();
+                    }
+                    Some(PointerDevice::Plain { pointer, .. }) => {
+                        pointer.set_cursor(serial, None, 0, 0);
+                    }
+                    None => {}
+                }
             }
             return;
         }
@@ -1371,13 +1433,24 @@ impl App {
             return;
         }
         input.last_cursor_kind = Some(kind);
-        if let Some(dev) = &input.cursor_shape {
-            let shape = match kind {
-                CursorKind::Default => Shape::Default,
-                CursorKind::Pointer => Shape::Pointer,
-                CursorKind::Text => Shape::Text,
-            };
-            dev.set_shape(serial, shape);
+        match input.pointer.as_ref() {
+            Some(PointerDevice::Themed(themed)) => {
+                if let Err(err) = themed.set_cursor(&conn, cursor_kind_to_icon(kind)) {
+                    tracing::debug!("failed to set cursor: {err}");
+                }
+            }
+            Some(PointerDevice::Plain {
+                cursor_shape: Some(dev),
+                ..
+            }) => {
+                let shape = match kind {
+                    CursorKind::Default => Shape::Default,
+                    CursorKind::Pointer => Shape::Pointer,
+                    CursorKind::Text => Shape::Text,
+                };
+                dev.set_shape(serial, shape);
+            }
+            _ => {}
         }
     }
 }
@@ -1554,17 +1627,41 @@ impl SeatHandler for App {
                 }
             }
             Capability::Pointer if self.seat_input(&seat).pointer.is_none() => {
-                match self.seats.get_pointer(qh, &seat) {
-                    Ok(pointer) => {
-                        let shape_dev = self
-                            .cursor_shape_manager
-                            .as_ref()
-                            .map(|m| m.get_shape_device(&pointer, qh));
-                        let input = self.seat_input(&seat);
-                        input.pointer = Some(pointer);
-                        input.cursor_shape = shape_dev;
+                let device = if let Some(shm) = &self.shm {
+                    let cursor_surface = self.compositor.create_surface(qh);
+                    match self.seats.get_pointer_with_theme::<Self, ()>(
+                        qh,
+                        &seat,
+                        shm.wl_shm(),
+                        cursor_surface,
+                        ThemeSpec::default(),
+                    ) {
+                        Ok(themed) => Some(PointerDevice::Themed(themed)),
+                        Err(err) => {
+                            tracing::warn!("cannot get themed pointer: {err}");
+                            None
+                        }
                     }
-                    Err(err) => tracing::warn!("cannot get pointer: {err}"),
+                } else {
+                    match self.seats.get_pointer(qh, &seat) {
+                        Ok(pointer) => {
+                            let cursor_shape = self
+                                .cursor_shape_manager
+                                .as_ref()
+                                .map(|m| m.get_shape_device(&pointer, qh));
+                            Some(PointerDevice::Plain {
+                                pointer,
+                                cursor_shape,
+                            })
+                        }
+                        Err(err) => {
+                            tracing::warn!("cannot get pointer: {err}");
+                            None
+                        }
+                    }
+                };
+                if let Some(device) = device {
+                    self.seat_input(&seat).pointer = Some(device);
                 }
             }
             _ => {}
@@ -1748,11 +1845,9 @@ impl PointerHandler for App {
                     // Explicitly ignore enter for active-output switching so bumping the mouse
                     // mid-password does not teleport keyboard focus.
                     let _ = self.active_output.on_pointer_enter(id);
-                    if let Some(input) = self
-                        .inputs
-                        .iter_mut()
-                        .find(|i| i.pointer.as_ref() == Some(pointer))
-                    {
+                    if let Some(input) = self.inputs.iter_mut().find(|i| {
+                        i.pointer.as_ref().map(PointerDevice::wl_pointer) == Some(pointer)
+                    }) {
                         input.pointer_surface = Some(event.surface.clone());
                         input.pointer_pos = event.position;
                         input.pointer_enter_serial = Some(serial);
@@ -1761,22 +1856,18 @@ impl PointerHandler for App {
                     self.update_pointer_cursor(pointer, &event.surface, event.position, true);
                 }
                 PointerEventKind::Leave { .. } => {
-                    if let Some(input) = self
-                        .inputs
-                        .iter_mut()
-                        .find(|i| i.pointer.as_ref() == Some(pointer))
-                    {
+                    if let Some(input) = self.inputs.iter_mut().find(|i| {
+                        i.pointer.as_ref().map(PointerDevice::wl_pointer) == Some(pointer)
+                    }) {
                         input.pointer_surface = None;
                         input.pointer_enter_serial = None;
                         input.last_cursor_kind = None;
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    if let Some(input) = self
-                        .inputs
-                        .iter_mut()
-                        .find(|i| i.pointer.as_ref() == Some(pointer))
-                    {
+                    if let Some(input) = self.inputs.iter_mut().find(|i| {
+                        i.pointer.as_ref().map(PointerDevice::wl_pointer) == Some(pointer)
+                    }) {
                         input.pointer_pos = event.position;
                     }
                     self.update_pointer_cursor(pointer, &event.surface, event.position, false);
@@ -1833,6 +1924,14 @@ impl PointerHandler for App {
                 _ => {}
             }
         }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        self.shm
+            .as_mut()
+            .expect("shm events only arrive once shm is bound")
     }
 }
 
@@ -1975,5 +2074,39 @@ mod tests {
         );
         assert!(exit.is_none());
         assert!(!dir.join(state_file::FILE_NAME).exists());
+    }
+
+    #[test]
+    fn signals_blocked_before_thread_spawn_are_inherited() {
+        let _signals = setup_signals().expect("setup_signals");
+        let (sigint_blocked, sigterm_blocked) = thread::spawn(|| unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            assert_eq!(libc::pthread_sigmask(0, std::ptr::null(), &mut set), 0);
+            (
+                libc::sigismember(&set, libc::SIGINT) == 1,
+                libc::sigismember(&set, libc::SIGTERM) == 1,
+            )
+        })
+        .join()
+        .expect("worker thread panicked");
+
+        assert!(sigint_blocked, "spawned thread must inherit SIGINT blocked");
+        assert!(
+            sigterm_blocked,
+            "spawned thread must inherit SIGTERM blocked"
+        );
+    }
+
+    #[test]
+    fn cursor_kind_maps_to_expected_cursor_icon() {
+        assert_eq!(
+            cursor_kind_to_icon(CursorKind::Default),
+            CursorIcon::Default
+        );
+        assert_eq!(
+            cursor_kind_to_icon(CursorKind::Pointer),
+            CursorIcon::Pointer
+        );
+        assert_eq!(cursor_kind_to_icon(CursorKind::Text), CursorIcon::Text);
     }
 }
