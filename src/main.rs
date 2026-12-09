@@ -1,5 +1,6 @@
 mod cli;
 pub mod fsutil;
+pub mod power;
 pub mod sessions;
 pub mod state_file;
 pub mod users;
