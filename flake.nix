@@ -39,10 +39,7 @@
             ];
           };
 
-          cargoLock = {
-            allowBuiltinFetchGit = true;
-            lockFile = ./Cargo.lock;
-          };
+          cargoLock.lockFile = ./Cargo.lock;
           strictDeps = true;
           nativeBuildInputs = [
             pkg-config

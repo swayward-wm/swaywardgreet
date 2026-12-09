@@ -123,18 +123,6 @@ swaywardgreet --preview -c examples/config.kdl
 
 It opens a normal window, accepts any password for a mock user, never runs a real power command, and reloads when the config changes.
 
-## Publishing `swayward-ui` to crates.io
-
-`Cargo.toml` currently takes `swayward-ui` from a pinned git revision of swaywardlock, with `.cargo/config.toml` replacing that source with a local checkout during development. Once `swayward-ui` is on crates.io, `swaywardgreet` depends on it as `swayward-ui = "0.1"` and the git pin and local patch go away. crates.io rejects git dependencies, so this has to happen first:
-
-1. In `swaywardlock/crates/swayward-ui`, point its `smithay` dependency at a published crates.io `smithay` version, not a git rev. If the renderer needs unreleased smithay, wait for a release or publish a fork under another name.
-2. Check that `swayward-ui/Cargo.toml` has `description`, `license = "GPL-3.0-or-later"`, `repository`, a `README` and a `version` (`0.1.0`); build `swaywardlock` against the same smithay; run its gates.
-3. `cargo publish --dry-run -p swayward-ui`, then `cargo publish -p swayward-ui`.
-4. In `swaywardgreet/Cargo.toml`: set `swayward-ui = "0.1"`, and set `smithay` to the same published version and features.
-5. Delete the local source replacement from `.cargo/config.toml` (and the file if empty), then `cargo update -p swayward-ui` to refresh `Cargo.lock`.
-6. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `nix build`. If `Cargo.lock` no longer holds git sources, `allowBuiltinFetchGit` in `flake.nix` is unneeded.
-7. Tag and release `swaywardgreet`.
-
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

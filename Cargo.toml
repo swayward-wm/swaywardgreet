@@ -9,7 +9,7 @@ repository = "https://github.com/swayward-wm/swaywardgreet"
 rust-version = "1.88"
 
 [dependencies]
-swayward-ui = { git = "https://github.com/swayward-wm/swaywardlock.git", rev = "19f3966f282a17612ea56d899f75253112d15a3d" }
+swayward-ui = "0.1"
 anyhow = "1.0"
 calloop = { version = "0.14", features = ["signals"] }
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -18,7 +18,7 @@ greetd_ipc = { version = "0.10", features = ["sync-codec"] }
 knuffel = "3.2.0"
 libc = "0.2"
 miette = { version = "5.10.0", features = ["fancy-no-backtrace"] }
-smithay = { git = "https://github.com/Smithay/smithay.git", rev = "0c05927e154463a9973ad3741bef793489c92b3f", default-features = false, features = ["renderer_gl"] }
+smithay = { version = "0.7.0", default-features = false, features = ["renderer_gl"] }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
