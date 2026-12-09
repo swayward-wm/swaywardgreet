@@ -152,7 +152,7 @@ struct ControlState {
     /// command queuing and multi-step PAM round trips so a cancel can never be raced past.
     cancel_gen: u64,
     shutdown: bool,
-    active_stream: Option<UnixStream>,
+    active_stream: Option<Arc<UnixStream>>,
 }
 
 impl SharedControl {
@@ -483,7 +483,7 @@ struct IpcWorker {
     event_tx: Sender<GreetdEvent>,
     wake: Option<WakeCallback>,
     control: Arc<SharedControl>,
-    stream: Option<UnixStream>,
+    stream: Option<Arc<UnixStream>>,
     state: WorkerState,
     handled_cancel_gen: u64,
     stopped: bool,
@@ -964,9 +964,9 @@ impl IpcWorker {
 
     fn do_round_trip<F>(&mut self, cmd_gen: u64, write_fn: F) -> RoundTrip
     where
-        F: FnOnce(&mut UnixStream) -> Result<(), greetd_ipc::codec::Error>,
+        F: FnOnce(&mut &UnixStream) -> Result<(), greetd_ipc::codec::Error>,
     {
-        let Some(ref mut stream) = self.stream else {
+        let Some(ref stream) = self.stream else {
             return RoundTrip::IoError("not connected".to_owned());
         };
 
@@ -980,10 +980,11 @@ impl IpcWorker {
                 return RoundTrip::Cancelled(guard.cancel_gen);
             }
             guard.in_flight = true;
-            guard.active_stream = stream.try_clone().ok();
+            guard.active_stream = Some(Arc::clone(stream));
         }
 
-        let io_res = write_fn(stream).and_then(|()| Response::read_from(stream));
+        let mut stream_ref: &UnixStream = stream;
+        let io_res = write_fn(&mut stream_ref).and_then(|()| Response::read_from(&mut stream_ref));
 
         let (cancel_gen, shutdown) = {
             let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1031,7 +1032,7 @@ impl IpcWorker {
                         attempt,
                         "greetd: connected"
                     );
-                    self.stream = Some(stream);
+                    self.stream = Some(Arc::new(stream));
                     return true;
                 }
                 Err(err) => {
