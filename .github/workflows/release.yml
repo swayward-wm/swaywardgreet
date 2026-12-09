@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'swaywardgreet-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: build & publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/swaywardgreet-v')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          ver="$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"/\1/')"
+          if [ "$tag" != "swaywardgreet-v$ver" ]; then
+            echo "Tag $tag does not match Cargo.toml version $ver" >&2
+            exit 1
+          fi
+
+      - name: Run full gate (fast + headless sway e2e)
+        run: nix develop -c contrib/gate
+
+      - name: Build release binary & bundle
+        run: |
+          ver="$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"/\1/')"
+          nix develop -c cargo build --release
+          stage="swaywardgreet-${ver}-x86_64-linux"
+          mkdir -p "dist/${stage}/bin" "dist/${stage}/libexec" "dist/${stage}/share/man/man1" \
+            "dist/${stage}/share/bash-completion/completions" \
+            "dist/${stage}/share/zsh/site-functions" \
+            "dist/${stage}/share/fish/vendor_completions.d" \
+            "dist/${stage}/share/doc/swaywardgreet"
+          install -Dm755 target/release/swaywardgreet "dist/${stage}/bin/swaywardgreet"
+          install -Dm755 contrib/swaywardgreet-session "dist/${stage}/libexec/swaywardgreet-session"
+          nix develop -c scdoc < docs/swaywardgreet.1.scd > "dist/${stage}/share/man/man1/swaywardgreet.1"
+          target/release/swaywardgreet completions bash > "dist/${stage}/share/bash-completion/completions/swaywardgreet"
+          target/release/swaywardgreet completions zsh > "dist/${stage}/share/zsh/site-functions/_swaywardgreet"
+          target/release/swaywardgreet completions fish > "dist/${stage}/share/fish/vendor_completions.d/swaywardgreet.fish"
+          cp -r examples "dist/${stage}/share/doc/swaywardgreet/"
+          install -m644 README.md LICENSE "dist/${stage}/share/doc/swaywardgreet/"
+          tar -C dist -cJf "dist/${stage}.tar.xz" "${stage}"
+          (cd dist && sha256sum "${stage}.tar.xz" > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/swaywardgreet-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          prerelease_flag=""
+          case "$tag" in
+            *-alpha*|*-beta*|*-rc*) prerelease_flag="--prerelease" ;;
+          esac
+          gh release create "$tag" dist/*.tar.xz dist/SHA256SUMS \
+            --title "$tag" \
+            --generate-notes \
+            $prerelease_flag
