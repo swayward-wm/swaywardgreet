@@ -132,6 +132,22 @@ pub fn power_kind_from_action(action: PowerAction) -> PowerActionKind {
     }
 }
 
+/// Escape Pango markup metacharacters (`&`, `<`, `>`) in untrusted runtime strings
+/// (GECOS display names, PAM prompts/errors, session names, keyboard layout names)
+/// so they can be safely substituted into Pango-markup label/input templates.
+pub fn escape_pango_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Complete interactive UI state for `swaywardgreet`.
 pub struct GreeterState {
     pub users: Vec<UserEntry>,
@@ -362,7 +378,12 @@ impl GreeterState {
     pub fn auth_view(&self) -> AuthView<'_> {
         let prompt_override = match self.input_mode {
             InputMode::ManualUsername => Some("Username"),
-            InputMode::Password | InputMode::VisiblePrompt => self.prompt.as_deref(),
+            // Pass the `$PROMPT` placeholder rather than raw PAM text so `WidgetCanvas`'s
+            // template resolver substitutes it in a single pass with Pango markup escaped
+            // (preventing untrusted PAM strings from injecting `$VAR` expansion or markup).
+            InputMode::Password | InputMode::VisiblePrompt => {
+                self.prompt.as_deref().map(|_| "$PROMPT")
+            }
         };
         let visible_text = match self.input_mode {
             InputMode::Password => None,
@@ -387,13 +408,15 @@ impl GreeterState {
 
     /// Greeter-specific template variable pairs (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`,
     /// `$FAIL`, `$ATTEMPTS`, `$LAYOUT`) for `WidgetCanvas`'s label resolver.
+    ///
+    /// All untrusted runtime values are Pango-markup-escaped.
     pub fn extra_textvars(&self) -> Vec<(&'static str, String)> {
-        let user = self.current_username().unwrap_or("").to_owned();
-        let display_name = self.current_display_name().unwrap_or("").to_owned();
-        let session = self.session_pill_label().unwrap_or("").to_owned();
-        let prompt = self.prompt.clone().unwrap_or_default();
-        let fail = self.last_failure.clone().unwrap_or_default();
-        let layout = self.layout_name.clone().unwrap_or_default();
+        let user = escape_pango_markup(self.current_username().unwrap_or(""));
+        let display_name = escape_pango_markup(self.current_display_name().unwrap_or(""));
+        let session = escape_pango_markup(self.session_pill_label().unwrap_or(""));
+        let prompt = escape_pango_markup(self.prompt.as_deref().unwrap_or(""));
+        let fail = escape_pango_markup(self.last_failure.as_deref().unwrap_or(""));
+        let layout = escape_pango_markup(self.layout_name.as_deref().unwrap_or(""));
         vec![
             ("$USER", user),
             ("$DISPLAY_NAME", display_name),
@@ -408,30 +431,33 @@ impl GreeterState {
     /// Resolve a `label` or `input-field` template string using `swayward_ui::textvars` plus all
     /// greeter variables (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`, `$FAIL`, `$ATTEMPTS`,
     /// `$LAYOUT`, `$TIME`, `$TIME12`).
+    ///
+    /// Untrusted runtime values are Pango-markup-escaped before substitution, and single-pass
+    /// substitution prevents `$VAR` expansion inside substituted values.
     pub fn resolve_template(&self, template: &str, time: (u32, u32)) -> String {
-        let user = self.current_username().unwrap_or("");
-        let display_name = self.current_display_name().unwrap_or("");
-        let session = self.session_pill_label().unwrap_or("");
-        let prompt = self.prompt.as_deref().unwrap_or("");
-        let fail = self.last_failure.as_deref().unwrap_or("");
-        let layout = self.layout_name.as_deref().unwrap_or("");
+        let user = escape_pango_markup(self.current_username().unwrap_or(""));
+        let display_name = escape_pango_markup(self.current_display_name().unwrap_or(""));
+        let session = escape_pango_markup(self.session_pill_label().unwrap_or(""));
+        let prompt = escape_pango_markup(self.prompt.as_deref().unwrap_or(""));
+        let fail = escape_pango_markup(self.last_failure.as_deref().unwrap_or(""));
+        let layout = escape_pango_markup(self.layout_name.as_deref().unwrap_or(""));
         let vars = Vars {
-            user,
-            desc: display_name,
+            user: &user,
+            desc: &display_name,
             time,
             attempts: self.failed_attempts,
             layout_index: self.layout_index,
-            layout_name: layout,
-            fail,
-            pam_prompt: prompt,
-            pam_fail: fail,
+            layout_name: &layout,
+            fail: &fail,
+            pam_prompt: &prompt,
+            pam_fail: &fail,
             fprint_prompt: "",
             fprint_fail: "",
         };
         let extra = [
-            ("$DISPLAY_NAME", display_name),
-            ("$SESSION", session),
-            ("$PROMPT", prompt),
+            ("$DISPLAY_NAME", display_name.as_str()),
+            ("$SESSION", session.as_str()),
+            ("$PROMPT", prompt.as_str()),
         ];
         textvars::substitute_with_extra(template, &vars, &extra)
     }
@@ -477,24 +503,19 @@ impl GreeterState {
         if let Some(t) = self.clear_at {
             if now >= t {
                 self.clear_at = None;
-                match self.input_mode {
-                    InputMode::Password => {
-                        if !self.password.is_empty() {
-                            self.password.clear();
-                            self.input_state = InputState::Clear;
-                            self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
-                            changed = true;
-                        }
-                    }
-                    InputMode::VisiblePrompt => {
-                        if !self.visible_buf.is_empty() {
-                            self.visible_buf.clear();
-                            self.input_state = InputState::Clear;
-                            self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
-                            changed = true;
-                        }
-                    }
-                    InputMode::ManualUsername => {}
+                let mut cleared = false;
+                if !self.password.is_empty() {
+                    self.password.clear();
+                    cleared = true;
+                }
+                if self.input_mode != InputMode::Password && !self.visible_buf.is_empty() {
+                    self.visible_buf.clear();
+                    cleared = true;
+                }
+                if cleared {
+                    self.input_state = InputState::Clear;
+                    self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
+                    changed = true;
                 }
             }
         }
@@ -506,6 +527,7 @@ impl GreeterState {
     pub fn on_greetd_event(&mut self, event: GreetdEvent, now: Instant) -> bool {
         match event {
             GreetdEvent::Prompt { secret, message } => {
+                self.pending_power_confirm = None;
                 self.prompt = Some(message);
                 self.awaiting_prompt_answer = true;
                 self.auth = AuthState::Idle;
@@ -625,10 +647,10 @@ impl GreeterState {
 
     /// Focus the input field directly (e.g. from a pointer click).
     pub fn focus_input(&mut self) -> UiAction {
-        let changed =
-            self.focus != FocusTarget::Input || self.pending_power_confirm.take().is_some();
+        let had_confirm = self.pending_power_confirm.take().is_some();
+        let focus_changed = self.focus != FocusTarget::Input;
         self.focus = FocusTarget::Input;
-        if changed {
+        if focus_changed || had_confirm {
             UiAction::Redraw
         } else {
             UiAction::None
@@ -677,26 +699,49 @@ impl GreeterState {
         let step = delta.rem_euclid(total_slots as i32) as usize;
         let next_slot = (current_slot + step) % total_slots;
 
+        let had_active_pam = self.awaiting_prompt_answer || self.auth == AuthState::Validating;
+
         if next_slot < n_users {
             let changed = self.selected_user != Some(next_slot);
             self.selected_user = Some(next_slot);
             self.manual_username = None;
-            if self.input_mode == InputMode::ManualUsername {
+            self.previous_user_before_manual = None;
+            if self.input_mode != InputMode::Password {
                 self.visible_buf.clear();
                 self.input_mode = InputMode::Password;
             }
-            if changed {
+            if changed || had_active_pam {
                 self.password.clear();
+                self.clear_at = None;
+                self.awaiting_prompt_answer = false;
+                self.prompt = None;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
                 return UiAction::UserChanged {
                     username: self.users[next_slot].username.clone(),
                 };
             }
             UiAction::Redraw
         } else {
-            // Landed on the `"Other..."` virtual slot.
+            // Landed on the `"Other..."` virtual slot: snapshot the previous real user so Esc
+            // can restore it even before Enter is pressed, and cancel any active PAM conversation.
+            if self.current_username().is_some() {
+                self.previous_user_before_manual =
+                    Some((self.selected_user, self.manual_username.clone()));
+            }
             self.selected_user = None;
             self.manual_username = None;
             self.password.clear();
+            self.visible_buf.clear();
+            self.clear_at = None;
+            self.input_mode = InputMode::Password;
+            if had_active_pam {
+                self.awaiting_prompt_answer = false;
+                self.prompt = None;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
+                return UiAction::CancelAuth;
+            }
             UiAction::Redraw
         }
     }
@@ -754,12 +799,27 @@ impl GreeterState {
             return UiAction::None;
         }
         self.pending_power_confirm = None;
-        self.previous_user_before_manual = Some((self.selected_user, self.manual_username.clone()));
+        // Preserve any snapshot already taken when cycling onto `"Other..."`.
+        if self.current_username().is_some() {
+            self.previous_user_before_manual =
+                Some((self.selected_user, self.manual_username.clone()));
+        }
+        self.password.clear();
+        self.clear_at = None;
+        let had_active_pam = self.awaiting_prompt_answer || self.auth == AuthState::Validating;
+        self.awaiting_prompt_answer = false;
+        self.prompt = None;
+        self.auth = AuthState::Idle;
+        self.auth_idle_at = None;
         self.visible_buf = self.manual_username.clone().unwrap_or_default();
         self.input_mode = InputMode::ManualUsername;
         self.focus = FocusTarget::Input;
         self.input_state = InputState::Idle;
-        UiAction::Redraw
+        if had_active_pam {
+            UiAction::CancelAuth
+        } else {
+            UiAction::Redraw
+        }
     }
 
     fn is_on_other_slot(&self) -> bool {
@@ -798,7 +858,7 @@ impl GreeterState {
 
         let was_in_flight = self.auth == AuthState::Validating || self.awaiting_prompt_answer;
 
-        if self.input_mode == InputMode::ManualUsername {
+        if self.input_mode == InputMode::ManualUsername || self.is_on_other_slot() {
             if let Some((prev_idx, prev_manual)) = self.previous_user_before_manual.take() {
                 self.selected_user = prev_idx;
                 self.manual_username = prev_manual;
@@ -935,10 +995,11 @@ impl GreeterState {
             return UiAction::UserChanged { username: trimmed };
         }
 
-        let (session_cmd, session_env) = self
-            .current_session()
-            .map(|s| (s.cmd.clone(), s.env.clone()))
-            .unwrap_or_default();
+        let Some(session) = self.current_session().filter(|s| !s.cmd.is_empty()) else {
+            self.error_banner = Some("No Wayland sessions available".to_owned());
+            return UiAction::Redraw;
+        };
+        let (session_cmd, session_env) = (session.cmd.clone(), session.env.clone());
 
         if self.awaiting_prompt_answer {
             self.awaiting_prompt_answer = false;
@@ -1325,7 +1386,8 @@ mod tests {
             now,
         );
         assert!(st.auth_view().focused);
-        assert_eq!(st.auth_view().prompt_override, Some("OTP code:"));
+        assert_eq!(st.auth_view().prompt_override, Some("$PROMPT"));
+        assert_eq!(st.resolve_template("$PROMPT", (9, 0)), "OTP code:");
         assert_eq!(st.auth_view().visible_text, Some(""));
 
         st.on_key(Keysym::_1, Some("1"), none, now);
@@ -1394,6 +1456,187 @@ mod tests {
         assert_eq!(
             out,
             "alice|Alice|Swayward|Enter PIN|Bad password|2|English (US)|09:05"
+        );
+    }
+
+    #[test]
+    fn power_confirm_cleared_on_focus_input_and_pam_prompt() {
+        let mut st = base_state();
+        let now = Instant::now();
+
+        // Arm Reboot confirm on PowerButton(1).
+        st.activate_power_button(1, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(1));
+        assert!(st.is_power_confirm_pending(1));
+
+        // focus_input() must unconditionally clear pending_power_confirm even when focus changes.
+        assert!(matches!(st.focus_input(), UiAction::Redraw));
+        assert_eq!(st.focus, FocusTarget::Input);
+        assert!(!st.is_power_confirm_pending(1));
+        assert!(st.pending_power_confirm.is_none());
+
+        // Arm again and receive an incoming PAM prompt -> must also clear pending_power_confirm.
+        st.activate_power_button(1, now);
+        assert!(st.is_power_confirm_pending(1));
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "Password:".into(),
+            },
+            now,
+        );
+        assert_eq!(st.focus, FocusTarget::Input);
+        assert!(!st.is_power_confirm_pending(1));
+    }
+
+    #[test]
+    fn switching_to_other_or_another_user_cancels_active_pam_prompt() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // Start a PAM prompt for alice.
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: false,
+                message: "OTP:".into(),
+            },
+            now,
+        );
+        assert_eq!(st.input_mode, InputMode::VisiblePrompt);
+
+        // Cycle alice -> bob -> Other...
+        match st.cycle_user(1) {
+            UiAction::UserChanged { username } => assert_eq!(username, "bob"),
+            other => panic!("expected UserChanged(bob), got {other:?}"),
+        }
+        assert_eq!(st.input_mode, InputMode::Password);
+        assert!(st.prompt.is_none());
+
+        // Start another PAM prompt on bob, then cycle onto "Other..." -> must emit CancelAuth.
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: false,
+                message: "Second factor:".into(),
+            },
+            now,
+        );
+        assert!(matches!(st.cycle_user(1), UiAction::CancelAuth));
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        assert!(st.prompt.is_none());
+        assert_eq!(st.input_mode, InputMode::Password);
+
+        // Pressing Enter on Input while on "Other..." must NOT submit bob's PAM answer;
+        // it enters ManualUsername instead.
+        st.focus = FocusTarget::Input;
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+    }
+
+    #[test]
+    fn entering_manual_username_clears_password_and_tick_clears_buffers() {
+        let mut st = base_state();
+        let t0 = Instant::now();
+        let none = KeyModifiers::default();
+
+        // Type a password, then enter manual username mode -> password must be zeroized
+        // immediately.
+        st.on_key(Keysym::s, Some("s"), none, t0);
+        st.on_key(Keysym::e, Some("e"), none, t0);
+        assert_eq!(st.password_len(), 2);
+
+        st.enter_manual_username();
+        assert_eq!(st.password_len(), 0);
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+
+        // Type in ManualUsername mode and let clear_after expire -> tick() clears visible_buf.
+        st.on_key(Keysym::a, Some("a"), none, t0);
+        assert_eq!(st.visible_buf, "a");
+        assert!(st.tick(t0 + Duration::from_secs(15)));
+        assert!(st.visible_buf.is_empty());
+    }
+
+    #[test]
+    fn escape_from_other_and_manual_mode_restores_previous_user() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // alice -> bob -> Other... -> Enter (ManualUsername) -> Esc => restores bob!
+        st.focus = FocusTarget::UserPill;
+        st.on_key(Keysym::Right, None, none, now); // bob
+        assert_eq!(st.current_username(), Some("bob"));
+        st.on_key(Keysym::Right, None, none, now); // Other...
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        st.on_key(Keysym::Return, None, none, now); // ManualUsername
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+
+        st.on_key(Keysym::Escape, None, none, now);
+        assert_eq!(st.input_mode, InputMode::Password);
+        assert_eq!(st.current_username(), Some("bob"));
+
+        // Also: bob -> Other... -> Esc (without pressing Enter) => restores bob!
+        st.focus = FocusTarget::UserPill;
+        st.on_key(Keysym::Right, None, none, now); // Other...
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        st.on_key(Keysym::Escape, None, none, now);
+        assert_eq!(st.current_username(), Some("bob"));
+        assert_eq!(st.input_mode, InputMode::Password);
+    }
+
+    #[test]
+    fn submit_without_session_shows_error_banner_and_does_not_submit() {
+        let cfg = Config::default();
+        let mut st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice", 1000)],
+            vec![],
+            vec![],
+            None,
+        );
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        st.on_key(Keysym::a, Some("a"), none, now);
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.auth, AuthState::Idle);
+        assert!(st.error_banner.is_some());
+        assert_eq!(st.password_len(), 1);
+    }
+
+    #[test]
+    fn template_and_prompt_override_escape_untrusted_pango_markup_and_vars() {
+        let cfg = Config::default();
+        let mut st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice <admin> & co", 1000)],
+            vec![session("s.desktop", "Sway & <Way>", "sway")],
+            vec![],
+            None,
+        );
+        st.prompt = Some("Enter $USER <b>PIN</b> & code".into());
+        st.last_failure = Some("<err>&bad".into());
+
+        // prompt_override uses "$PROMPT" placeholder rather than raw PAM text.
+        assert_eq!(st.auth_view().prompt_override, Some("$PROMPT"));
+
+        // Resolving "$PROMPT" neither expands "$USER" nor passes raw "<" / "&".
+        assert_eq!(
+            st.resolve_template("$PROMPT", (12, 0)),
+            "Enter $USER &lt;b&gt;PIN&lt;/b&gt; &amp; code"
+        );
+        // Trusted template markup around untrusted variables stays intact while values are escaped.
+        assert_eq!(
+            st.resolve_template("<b>$DISPLAY_NAME</b> ($SESSION) $FAIL", (12, 0)),
+            "<b>Alice &lt;admin&gt; &amp; co</b> (Sway &amp; &lt;Way&gt;) &lt;err&gt;&amp;bad"
         );
     }
 }

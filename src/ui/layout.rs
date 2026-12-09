@@ -107,7 +107,16 @@ impl ControlsLayout {
         let power_buttons = layout_power_bar(viewport, config, state, &measured.power_texts);
 
         let max_banner_w = (viewport.w - 2.0 * EDGE_MARGIN).clamp(160.0, 720.0);
-        let mut banner_y = EDGE_MARGIN;
+        let mut banner_y =
+            if config.power.position == PowerPosition::TopCenter && !power_buttons.is_empty() {
+                let power_bottom = power_buttons
+                    .iter()
+                    .map(|r| r.loc.y + r.size.h)
+                    .fold(EDGE_MARGIN, f64::max);
+                power_bottom + BANNER_GAP
+            } else {
+                EDGE_MARGIN
+            };
 
         let error_banner = state.error_banner.as_deref().map(|msg| {
             let text_size = measured
@@ -147,6 +156,18 @@ impl ControlsLayout {
 
     /// Hit-test a pointer coordinate in logical surface coordinates.
     pub fn hit_test(&self, point: Point<f64, Logical>) -> Option<HitTarget> {
+        // Banners render on top of all controls and block pointer clicks from falling through
+        // to anything occluded beneath them.
+        if let Some(rect) = self.error_banner {
+            if rect_contains(rect, point) {
+                return None;
+            }
+        }
+        if let Some(rect) = self.status_banner {
+            if rect_contains(rect, point) {
+                return None;
+            }
+        }
         for (i, rect) in self.power_buttons.iter().enumerate() {
             if rect_contains(*rect, point) {
                 return Some(HitTarget::PowerButton(i));
@@ -190,6 +211,9 @@ impl GreeterState {
         point: Point<f64, Logical>,
         now: Instant,
     ) -> UiAction {
+        if self.auth == swayward_ui::state::AuthState::Validating {
+            return UiAction::None;
+        }
         match layout.hit_test(point) {
             Some(HitTarget::InputField) => self.focus_input(),
             Some(HitTarget::UserPill) => self.activate_user_pill(),
@@ -208,6 +232,9 @@ impl GreeterState {
         point: Point<f64, Logical>,
         delta: f64,
     ) -> UiAction {
+        if self.auth == swayward_ui::state::AuthState::Validating {
+            return UiAction::None;
+        }
         if delta == 0.0 || !delta.is_finite() {
             return UiAction::None;
         }
@@ -528,5 +555,69 @@ mod tests {
             assert!(first.loc.x >= 0.0 && last.loc.x + last.size.w <= viewport.w);
             assert!(first.loc.y >= 0.0 && first.loc.y + first.size.h <= viewport.h);
         }
+    }
+
+    #[test]
+    fn pointer_click_and_scroll_gated_during_validation() {
+        let (cfg, mut st) = sample_state_and_config();
+        let viewport = Size::<f64, Logical>::from((1920.0, 1080.0));
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let now = Instant::now();
+
+        st.auth = swayward_ui::state::AuthState::Validating;
+        let user_pt = center(layout.user_pill.unwrap());
+        let session_pt = center(layout.session_pill.unwrap());
+
+        assert!(matches!(
+            st.on_pointer_click(&layout, user_pt, now),
+            UiAction::None
+        ));
+        assert!(matches!(
+            st.on_pointer_click(&layout, session_pt, now),
+            UiAction::None
+        ));
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, user_pt, 1.0),
+            UiAction::None
+        ));
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, session_pt, 1.0),
+            UiAction::None
+        ));
+        assert_eq!(st.current_username(), Some("alice"));
+        assert_eq!(st.session_pill_label(), Some("Swayward"));
+    }
+
+    #[test]
+    fn banner_does_not_overlap_top_center_power_bar_and_blocks_hit_test() {
+        let (mut cfg, mut st) = sample_state_and_config();
+        cfg.power.position = PowerPosition::TopCenter;
+        st.error_banner = Some("Config error: bad syntax".into());
+        st.status_banner = Some("Waiting for fingerprint...".into());
+
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+
+        let err_rect = layout.error_banner.expect("error banner present");
+        let status_rect = layout.status_banner.expect("status banner present");
+        let power_bottom = layout
+            .power_buttons
+            .iter()
+            .map(|r| r.loc.y + r.size.h)
+            .fold(0.0_f64, f64::max);
+
+        // Error banner is positioned cleanly below the TopCenter power bar.
+        assert!(
+            err_rect.loc.y >= power_bottom + BANNER_GAP - 1e-9,
+            "banner y={} overlaps TopCenter power bar bottom={}",
+            err_rect.loc.y,
+            power_bottom
+        );
+        assert!(status_rect.loc.y >= err_rect.loc.y + err_rect.size.h);
+
+        // Even if a banner rect explicitly overlaps a power button, hit_test blocks click-through.
+        let mut occluded = layout.clone();
+        occluded.error_banner = Some(layout.power_buttons[0]);
+        assert_eq!(occluded.hit_test(center(layout.power_buttons[0])), None);
     }
 }
