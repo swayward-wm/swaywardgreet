@@ -13,6 +13,7 @@
           rustPlatform,
           pkg-config,
           installShellFiles,
+          scdoc,
           python3,
           cairo,
           pango,
@@ -27,6 +28,11 @@
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
+              ./contrib
+              ./docs
+              ./examples
+              ./LICENSE
+              ./README.md
               ./src
               ./Cargo.toml
               ./Cargo.lock
@@ -41,6 +47,7 @@
           nativeBuildInputs = [
             pkg-config
             installShellFiles
+            scdoc
             python3
           ];
 
@@ -53,7 +60,6 @@
             python3
           ];
 
-
           # Full test suite runs in CI via nix develop.
           doCheck = false;
 
@@ -62,6 +68,15 @@
               --bash <($out/bin/swaywardgreet completions bash) \
               --fish <($out/bin/swaywardgreet completions fish) \
               --zsh <($out/bin/swaywardgreet completions zsh)
+            scdoc < docs/swaywardgreet.1.scd > swaywardgreet.1
+            installManPage swaywardgreet.1
+            install -Dm755 contrib/swaywardgreet-session $out/libexec/swaywardgreet-session
+            mkdir -p $out/share/doc/swaywardgreet
+            cp -r docs examples $out/share/doc/swaywardgreet/
+            install -m644 README.md LICENSE $out/share/doc/swaywardgreet/
+            for example in examples/*.kdl; do
+              $out/bin/swaywardgreet validate -c "$example"
+            done
           '';
 
           env.RUSTFLAGS = toString (
@@ -111,6 +126,8 @@
               pkgs.git
               pkgs.python3
               pkgs.zsh
+              pkgs.scdoc
+              pkgs.shellcheck
               pkgs.sway
             ];
             nativeBuildInputs = [ pkgs.pkg-config ];

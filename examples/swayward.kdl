@@ -1,0 +1,35 @@
+// Example /etc/swaywardgreet/swayward.kdl: a locked-down swayward session that only hosts the
+// greeter. Start it from greetd with:
+//     swayward -c /etc/swaywardgreet/swayward.kdl
+//
+// Keyboard interactivity on a layer surface does not stop compositor keybindings, so every
+// default desktop bind (terminal, launcher, screenshot, workspace and window management, quit)
+// is absent: this file defines no terminal, launcher, screenshot, workspace or window binds,
+// and swayward does not merge in its default binds when a config file exists. Do not copy
+// anything from the default config's `binds` section here.
+
+input {
+    keyboard {
+        xkb {
+            // Set your layouts here; leave empty to use org.freedesktop.locale1.
+            // layout "us,se"
+            // options "grp:alt_shift_toggle"
+        }
+        numlock
+    }
+}
+
+// Only the binds listed here exist.
+binds {
+    // Keyboard-layout switching. $LAYOUT in a label shows the active one.
+    Ctrl+Alt+Space { switch-layout "next"; }
+}
+
+// VT switching (Ctrl+Alt+F1..F12) is handled by the compositor's session backend and needs no
+// bind. Keep it: it is the way out if the greeter misbehaves.
+
+prefer-no-csd
+
+// The wrapper runs swaywardgreet, then ends this compositor: immediately after a successful
+// login, after a short delay on a crash (so greetd does not restart in a tight loop).
+spawn-at-startup "/usr/libexec/swaywardgreet-session"

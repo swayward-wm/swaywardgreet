@@ -1,0 +1,96 @@
+// Example /etc/swaywardgreet/config.kdl
+//
+// Check it with: swaywardgreet validate -c /etc/swaywardgreet/config.kdl
+// Try it without logging in: swaywardgreet --preview -c examples/config.kdl
+//
+// The unprivileged `greeter` user reads this file and everything it includes, so use absolute
+// paths readable by that user (not `~`, which expands to greeter's home).
+//
+// A broken config does not lock you out: the greeter falls back to its built-in look and
+// shows the error in a banner.
+
+// Shared wallpaper, clock, ring and animations (also usable from swaywardlock).
+// Installed, use the absolute path:
+//     include "/etc/swayward/shared-look.kdl"
+// Relative paths resolve against this file's directory, so the example validates in-tree.
+include "shared-look.kdl"
+
+general {
+    hide-cursor false
+    // Open the greetd session as soon as the user is known (fingerprint-first PAM stacks)
+    // instead of on first submit.
+    eager-session false
+    fail-timeout-ms 3000
+    // At least 1000.
+    clear-input-after-ms 10000
+}
+
+user {
+    // Pre-selected user when there is no remembered one.
+    default "martintrojer"
+    remember-last true
+    show-users true
+    // Allow typing a username that is not in the list (press `e`).
+    allow-manual true
+}
+
+session {
+    // Matches a .desktop file name or a custom-session id.
+    default "swayward"
+    remember-last true
+    wayland-dirs "/usr/share/wayland-sessions"
+}
+
+// An extra session that is not a .desktop file. `exec` is argv, never run through a shell.
+custom-session "swayward-debug" {
+    name "swayward (debug log)"
+    exec "env" "RUST_LOG=debug" "swayward-session"
+    desktop-names "swayward"
+}
+
+power {
+    position "bottom-right"
+    // Any subset of: suspend reboot reboot-to-firmware poweroff
+    actions "suspend" "reboot" "reboot-to-firmware" "poweroff"
+    // Press twice to run.
+    confirm false
+
+    // Per-action overrides. A single argument is split on whitespace; several are argv.
+    poweroff { confirm true; }
+    // reboot-to-firmware { command "systemctl --no-ask-password reboot --firmware-setup"; }
+}
+
+// Keys: F1..F12 style names.
+bindings {
+    cycle-user "F2"
+    cycle-session "F3"
+    focus-power "F10"
+}
+
+user-selector {
+    position 0 -180
+    halign "center"
+    valign "center"
+    font "Sans 13"
+    rounding 12
+    padding 8
+}
+
+session-selector {
+    position 0 -220
+    halign "center"
+    valign "center"
+    font "Sans 13"
+    rounding 12
+    padding 8
+}
+
+// Greeter-specific text: $USER $DISPLAY_NAME $SESSION $PROMPT $FAIL $ATTEMPTS $LAYOUT $TIME
+label {
+    text "$PROMPT"
+    font "Sans 12"
+    position 0 -100
+}
+
+// An input-field can replace or accompany the ring:
+// input-field { }
