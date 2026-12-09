@@ -107,16 +107,19 @@ impl ControlsLayout {
         let power_buttons = layout_power_bar(viewport, config, state, &measured.power_texts);
 
         let max_banner_w = (viewport.w - 2.0 * EDGE_MARGIN).clamp(160.0, 720.0);
-        let mut banner_y =
-            if config.power.position == PowerPosition::TopCenter && !power_buttons.is_empty() {
-                let power_bottom = power_buttons
-                    .iter()
-                    .map(|r| r.loc.y + r.size.h)
-                    .fold(EDGE_MARGIN, f64::max);
-                power_bottom + BANNER_GAP
-            } else {
-                EDGE_MARGIN
-            };
+        let mut banner_y = if matches!(
+            config.power.position,
+            PowerPosition::TopLeft | PowerPosition::TopCenter | PowerPosition::TopRight
+        ) && !power_buttons.is_empty()
+        {
+            let power_bottom = power_buttons
+                .iter()
+                .map(|r| r.loc.y + r.size.h)
+                .fold(EDGE_MARGIN, f64::max);
+            power_bottom + BANNER_GAP
+        } else {
+            EDGE_MARGIN
+        };
 
         let error_banner = state.error_banner.as_deref().map(|msg| {
             let text_size = measured
@@ -619,5 +622,39 @@ mod tests {
         let mut occluded = layout.clone();
         occluded.error_banner = Some(layout.power_buttons[0]);
         assert_eq!(occluded.hit_test(center(layout.power_buttons[0])), None);
+    }
+
+    #[test]
+    fn banner_does_not_overlap_top_corner_power_bar_on_narrow_screen() {
+        let (mut cfg, mut st) = sample_state_and_config();
+        st.error_banner = Some(
+            "Config error in /etc/swaywardgreet/config.kdl: unexpected token near line 42 column 18"
+                .into(),
+        );
+        let viewport = Size::<f64, Logical>::from((1024.0, 768.0));
+
+        for pos in [PowerPosition::TopLeft, PowerPosition::TopRight] {
+            cfg.power.position = pos;
+            let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+            let err_rect = layout.error_banner.expect("error banner present");
+            let power_bottom = layout
+                .power_buttons
+                .iter()
+                .map(|r| r.loc.y + r.size.h)
+                .fold(0.0_f64, f64::max);
+            assert!(
+                err_rect.loc.y >= power_bottom + BANNER_GAP - 1e-9,
+                "pos={pos:?}: banner y={} overlaps power bar bottom={}",
+                err_rect.loc.y,
+                power_bottom
+            );
+            // Every power button remains directly clickable.
+            for (i, &btn) in layout.power_buttons.iter().enumerate() {
+                assert_eq!(
+                    layout.hit_test(center(btn)),
+                    Some(HitTarget::PowerButton(i))
+                );
+            }
+        }
     }
 }
