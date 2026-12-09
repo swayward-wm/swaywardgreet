@@ -1,0 +1,1399 @@
+//! Pure greeter interactive UI state machine and keyboard navigation.
+//!
+//! No Wayland or GLES dependencies: fully unit-testable in isolation.
+
+use std::time::{Duration, Instant};
+
+use swayward_ui::secret::SecretBuf;
+use swayward_ui::state::{AuthState, AuthView, InputState};
+use swayward_ui::textvars::{self, Vars};
+use xkbcommon::xkb::{self, Keysym};
+
+use crate::config::{BindingsConfig, Config, PowerActionKind};
+use crate::greetd::GreetdEvent;
+use crate::power::PowerAction;
+use crate::sessions::Session;
+use crate::state_file::{self, PersistedState};
+use crate::users::UserEntry;
+
+/// Input-idle decay timer (matches swaylock / swaywardlock).
+pub const INPUT_IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Inline 2-press power confirmation window.
+pub const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Label shown on the user pill when manual entry is selected with no username yet.
+pub const OTHER_USER_LABEL: &str = "Other...";
+
+/// Currently focused interactive control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    Input,
+    UserPill,
+    SessionPill,
+    PowerButton(usize),
+}
+
+/// Active mode of the text input field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    /// Masked secret input stored in `SecretBuf`.
+    Password,
+    /// Plaintext input for a `greetd` `Visible` PAM prompt (OTP, security question, etc.).
+    VisiblePrompt,
+    /// Plaintext input for typing a custom username (`Enter` confirms and returns to `Password`,
+    /// `Esc` cancels and restores the previous user).
+    ManualUsername,
+}
+
+/// Modifier state for keyboard events (decoupled from Wayland/SCTK).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+/// Action returned by keyboard and pointer handlers for the application loop to dispatch.
+#[derive(Debug)]
+pub enum UiAction {
+    None,
+    Redraw,
+    SubmitPassword {
+        username: String,
+        secret: SecretBuf,
+        session_cmd: Vec<String>,
+        session_env: Vec<String>,
+    },
+    SubmitAnswer {
+        response: Option<String>,
+        secret: Option<SecretBuf>,
+        session_cmd: Vec<String>,
+        session_env: Vec<String>,
+    },
+    CancelAuth,
+    UserChanged {
+        username: String,
+    },
+    RunPower(PowerAction),
+}
+
+/// Parsed quick-key bindings from [`BindingsConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParsedBindings {
+    pub cycle_user: Option<Keysym>,
+    pub cycle_session: Option<Keysym>,
+    pub focus_power: Option<Keysym>,
+}
+
+impl ParsedBindings {
+    pub fn from_config(cfg: &BindingsConfig) -> Self {
+        Self {
+            cycle_user: parse_keysym(&cfg.cycle_user),
+            cycle_session: parse_keysym(&cfg.cycle_session),
+            focus_power: parse_keysym(&cfg.focus_power),
+        }
+    }
+}
+
+/// Parse an XKB keysym name (e.g. `"F2"`, `"F3"`, `"F10"`). Empty or invalid names return `None`.
+pub fn parse_keysym(name: &str) -> Option<Keysym> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sym = xkb::keysym_from_name(trimmed, xkb::KEYSYM_CASE_INSENSITIVE);
+    if sym == Keysym::NoSymbol {
+        tracing::warn!(key = %trimmed, "ignoring unknown binding keysym");
+        None
+    } else {
+        Some(sym)
+    }
+}
+
+/// Convert a config [`PowerActionKind`] to a runtime [`PowerAction`].
+pub fn power_action_from_kind(kind: PowerActionKind) -> PowerAction {
+    match kind {
+        PowerActionKind::Suspend => PowerAction::Suspend,
+        PowerActionKind::Reboot => PowerAction::Reboot,
+        PowerActionKind::RebootToFirmware => PowerAction::RebootToFirmware,
+        PowerActionKind::Poweroff => PowerAction::Poweroff,
+    }
+}
+
+/// Convert a runtime [`PowerAction`] to its config [`PowerActionKind`].
+pub fn power_kind_from_action(action: PowerAction) -> PowerActionKind {
+    match action {
+        PowerAction::Suspend => PowerActionKind::Suspend,
+        PowerAction::Reboot => PowerActionKind::Reboot,
+        PowerAction::RebootToFirmware => PowerActionKind::RebootToFirmware,
+        PowerAction::Poweroff => PowerActionKind::Poweroff,
+    }
+}
+
+/// Complete interactive UI state for `swaywardgreet`.
+pub struct GreeterState {
+    pub users: Vec<UserEntry>,
+    pub selected_user: Option<usize>,
+    pub manual_username: Option<String>,
+    pub show_users: bool,
+    pub allow_manual: bool,
+
+    pub sessions: Vec<Session>,
+    pub selected_session: Option<usize>,
+
+    pub power_actions: Vec<PowerAction>,
+    power_confirm: Vec<bool>,
+    pub pending_power_confirm: Option<(usize, Instant)>,
+
+    pub focus: FocusTarget,
+    pub input_mode: InputMode,
+    password: SecretBuf,
+    pub visible_buf: String,
+
+    pub auth: AuthState,
+    pub input_state: InputState,
+    pub highlight_start: u32,
+    pub keystrokes: u64,
+    pub failed_attempts: u32,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub layout_name: Option<String>,
+    pub layout_index: u32,
+    pub has_multiple_layouts: bool,
+
+    pub prompt: Option<String>,
+    pub status_banner: Option<String>,
+    pub error_banner: Option<String>,
+    pub last_failure: Option<String>,
+
+    awaiting_prompt_answer: bool,
+    previous_user_before_manual: Option<(Option<usize>, Option<String>)>,
+
+    fail_timeout: Duration,
+    clear_after: Duration,
+    input_idle_at: Option<Instant>,
+    auth_idle_at: Option<Instant>,
+    clear_at: Option<Instant>,
+
+    bindings: ParsedBindings,
+    rng_state: u64,
+}
+
+impl GreeterState {
+    /// Construct initial greeter state from config, persisted state, discovered users/sessions,
+    /// visible power actions, and an optional startup config-error banner.
+    pub fn new(
+        config: &Config,
+        persisted: &PersistedState,
+        users: Vec<UserEntry>,
+        sessions: Vec<Session>,
+        power_actions: Vec<PowerAction>,
+        config_error_banner: Option<String>,
+    ) -> Self {
+        let user_default = config.user.default.as_deref();
+        let persisted_for_user = if config.user.remember_last {
+            persisted
+        } else {
+            &PersistedState::default()
+        };
+        let selected_user = state_file::resolve_user(user_default, persisted_for_user, &users)
+            .and_then(|u| users.iter().position(|x| x.username == u.username));
+
+        let manual_username = if selected_user.is_none() {
+            user_default
+                .or(persisted_for_user.last_user.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
+        let session_default = config.session.default.as_deref();
+        let persisted_for_session = if config.session.remember_last {
+            persisted
+        } else {
+            &PersistedState::default()
+        };
+        let selected_session =
+            state_file::resolve_session(session_default, persisted_for_session, &sessions)
+                .and_then(|s| sessions.iter().position(|x| x.id == s.id));
+
+        let power_confirm = power_actions
+            .iter()
+            .map(|&a| config.power.confirm_for(power_kind_from_action(a)))
+            .collect();
+
+        // If no user is known at all and manual entry is allowed, start in ManualUsername mode.
+        let input_mode =
+            if selected_user.is_none() && manual_username.is_none() && config.user.allow_manual {
+                InputMode::ManualUsername
+            } else {
+                InputMode::Password
+            };
+
+        Self {
+            users,
+            selected_user,
+            manual_username,
+            show_users: config.user.show_users,
+            allow_manual: config.user.allow_manual,
+            sessions,
+            selected_session,
+            power_actions,
+            power_confirm,
+            pending_power_confirm: None,
+            focus: FocusTarget::Input,
+            input_mode,
+            password: SecretBuf::new(),
+            visible_buf: String::new(),
+            auth: AuthState::Idle,
+            input_state: InputState::Idle,
+            highlight_start: 0,
+            keystrokes: 0,
+            failed_attempts: 0,
+            caps_lock: false,
+            num_lock: false,
+            layout_name: None,
+            layout_index: 0,
+            has_multiple_layouts: false,
+            prompt: None,
+            status_banner: None,
+            error_banner: config_error_banner,
+            last_failure: None,
+            awaiting_prompt_answer: false,
+            previous_user_before_manual: None,
+            fail_timeout: Duration::from_millis(config.general.fail_timeout_ms.into()),
+            clear_after: Duration::from_millis(config.general.clear_input_after_ms.into()),
+            input_idle_at: None,
+            auth_idle_at: None,
+            clear_at: None,
+            bindings: ParsedBindings::from_config(&config.bindings),
+            rng_state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    /// Number of characters currently in the secret password buffer.
+    pub fn password_len(&self) -> usize {
+        self.password.len_chars()
+    }
+
+    /// Whether the user pill is visible and focusable.
+    pub fn show_user_pill(&self) -> bool {
+        (self.show_users && !self.users.is_empty()) || self.allow_manual
+    }
+
+    /// Whether the session pill is visible and focusable.
+    pub fn show_session_pill(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    /// Currently active username (either from discovered `users` or `manual_username`).
+    pub fn current_username(&self) -> Option<&str> {
+        if let Some(idx) = self.selected_user {
+            if let Some(u) = self.users.get(idx) {
+                return Some(u.username.as_str());
+            }
+        }
+        self.manual_username.as_deref()
+    }
+
+    /// Display name for the active user (GECOS full name if set, else username).
+    pub fn current_display_name(&self) -> Option<&str> {
+        if let Some(idx) = self.selected_user {
+            if let Some(u) = self.users.get(idx) {
+                if !u.display_name.is_empty() {
+                    return Some(u.display_name.as_str());
+                }
+                return Some(u.username.as_str());
+            }
+        }
+        self.manual_username.as_deref()
+    }
+
+    /// Label rendered inside the user pill.
+    pub fn user_pill_label(&self) -> &str {
+        self.current_display_name().unwrap_or(OTHER_USER_LABEL)
+    }
+
+    /// Currently selected session, if any.
+    pub fn current_session(&self) -> Option<&Session> {
+        self.selected_session.and_then(|i| self.sessions.get(i))
+    }
+
+    /// Label rendered inside the session pill.
+    pub fn session_pill_label(&self) -> Option<&str> {
+        self.current_session().map(|s| s.name.as_str())
+    }
+
+    /// Whether `power_actions[idx]` currently has an active inline confirm prompt.
+    pub fn is_power_confirm_pending(&self, idx: usize) -> bool {
+        matches!(self.pending_power_confirm, Some((i, _)) if i == idx)
+    }
+
+    /// Label rendered on power button `idx` (switches to `"Reboot?"` etc. while armed).
+    pub fn power_button_label(&self, idx: usize) -> Option<&'static str> {
+        let action = *self.power_actions.get(idx)?;
+        if self.is_power_confirm_pending(idx) {
+            Some(action.confirm_label())
+        } else {
+            Some(action.label())
+        }
+    }
+
+    /// Ordered list of currently visible focusable targets.
+    pub fn focus_targets(&self) -> Vec<FocusTarget> {
+        let mut out = Vec::with_capacity(3 + self.power_actions.len());
+        out.push(FocusTarget::Input);
+        if self.show_user_pill() {
+            out.push(FocusTarget::UserPill);
+        }
+        if self.show_session_pill() {
+            out.push(FocusTarget::SessionPill);
+        }
+        for i in 0..self.power_actions.len() {
+            out.push(FocusTarget::PowerButton(i));
+        }
+        out
+    }
+
+    /// Read-only view of authentication & input state for `swayward-ui` widgets.
+    pub fn auth_view(&self) -> AuthView<'_> {
+        let prompt_override = match self.input_mode {
+            InputMode::ManualUsername => Some("Username"),
+            InputMode::Password | InputMode::VisiblePrompt => self.prompt.as_deref(),
+        };
+        let visible_text = match self.input_mode {
+            InputMode::Password => None,
+            InputMode::VisiblePrompt | InputMode::ManualUsername => Some(self.visible_buf.as_str()),
+        };
+        AuthView {
+            auth: self.auth,
+            input: self.input_state,
+            highlight_start: self.highlight_start,
+            password_len: self.password.len_chars(),
+            failed_attempts: self.failed_attempts,
+            caps_lock: self.caps_lock,
+            num_lock: self.num_lock,
+            keystrokes: self.keystrokes,
+            layout_name: self.layout_name.as_deref(),
+            has_multiple_layouts: self.has_multiple_layouts,
+            prompt_override,
+            focused: self.focus == FocusTarget::Input,
+            visible_text,
+        }
+    }
+
+    /// Greeter-specific template variable pairs (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`,
+    /// `$FAIL`, `$ATTEMPTS`, `$LAYOUT`) for `WidgetCanvas`'s label resolver.
+    pub fn extra_textvars(&self) -> Vec<(&'static str, String)> {
+        let user = self.current_username().unwrap_or("").to_owned();
+        let display_name = self.current_display_name().unwrap_or("").to_owned();
+        let session = self.session_pill_label().unwrap_or("").to_owned();
+        let prompt = self.prompt.clone().unwrap_or_default();
+        let fail = self.last_failure.clone().unwrap_or_default();
+        let layout = self.layout_name.clone().unwrap_or_default();
+        vec![
+            ("$USER", user),
+            ("$DISPLAY_NAME", display_name),
+            ("$SESSION", session),
+            ("$PROMPT", prompt),
+            ("$FAIL", fail),
+            ("$ATTEMPTS", self.failed_attempts.to_string()),
+            ("$LAYOUT", layout),
+        ]
+    }
+
+    /// Resolve a `label` or `input-field` template string using `swayward_ui::textvars` plus all
+    /// greeter variables (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`, `$FAIL`, `$ATTEMPTS`,
+    /// `$LAYOUT`, `$TIME`, `$TIME12`).
+    pub fn resolve_template(&self, template: &str, time: (u32, u32)) -> String {
+        let user = self.current_username().unwrap_or("");
+        let display_name = self.current_display_name().unwrap_or("");
+        let session = self.session_pill_label().unwrap_or("");
+        let prompt = self.prompt.as_deref().unwrap_or("");
+        let fail = self.last_failure.as_deref().unwrap_or("");
+        let layout = self.layout_name.as_deref().unwrap_or("");
+        let vars = Vars {
+            user,
+            desc: display_name,
+            time,
+            attempts: self.failed_attempts,
+            layout_index: self.layout_index,
+            layout_name: layout,
+            fail,
+            pam_prompt: prompt,
+            pam_fail: fail,
+            fprint_prompt: "",
+            fprint_fail: "",
+        };
+        let extra = [
+            ("$DISPLAY_NAME", display_name),
+            ("$SESSION", session),
+            ("$PROMPT", prompt),
+        ];
+        textvars::substitute_with_extra(template, &vars, &extra)
+    }
+
+    /// Earliest pending timer deadline, for scheduling the calloop timer.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.input_idle_at,
+            self.auth_idle_at,
+            self.clear_at,
+            self.pending_power_confirm.map(|(_, d)| d),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Advance timers to `now`. Returns `true` if any visible state changed and a redraw is needed.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some((_, deadline)) = self.pending_power_confirm {
+            if now >= deadline {
+                self.pending_power_confirm = None;
+                changed = true;
+            }
+        }
+        if let Some(t) = self.input_idle_at {
+            if now >= t {
+                self.input_idle_at = None;
+                self.input_state = InputState::Idle;
+                changed = true;
+            }
+        }
+        if let Some(t) = self.auth_idle_at {
+            if now >= t {
+                self.auth_idle_at = None;
+                if self.auth == AuthState::Invalid {
+                    self.auth = AuthState::Idle;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(t) = self.clear_at {
+            if now >= t {
+                self.clear_at = None;
+                match self.input_mode {
+                    InputMode::Password => {
+                        if !self.password.is_empty() {
+                            self.password.clear();
+                            self.input_state = InputState::Clear;
+                            self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
+                            changed = true;
+                        }
+                    }
+                    InputMode::VisiblePrompt => {
+                        if !self.visible_buf.is_empty() {
+                            self.visible_buf.clear();
+                            self.input_state = InputState::Clear;
+                            self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
+                            changed = true;
+                        }
+                    }
+                    InputMode::ManualUsername => {}
+                }
+            }
+        }
+        changed
+    }
+
+    /// Apply an incoming [`GreetdEvent`] from the worker thread. Returns `true` if redraw is
+    /// needed.
+    pub fn on_greetd_event(&mut self, event: GreetdEvent, now: Instant) -> bool {
+        match event {
+            GreetdEvent::Prompt { secret, message } => {
+                self.prompt = Some(message);
+                self.awaiting_prompt_answer = true;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
+                self.password.clear();
+                self.visible_buf.clear();
+                self.input_mode = if secret {
+                    InputMode::Password
+                } else {
+                    InputMode::VisiblePrompt
+                };
+                self.focus = FocusTarget::Input;
+                true
+            }
+            GreetdEvent::Info(msg) => {
+                self.status_banner = Some(msg);
+                true
+            }
+            GreetdEvent::ErrorBanner(msg) => {
+                self.error_banner = Some(msg);
+                true
+            }
+            GreetdEvent::AuthSucceeded { .. } => {
+                self.awaiting_prompt_answer = false;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
+                self.password.clear();
+                self.visible_buf.clear();
+                true
+            }
+            GreetdEvent::SessionStarted => {
+                self.password.clear();
+                self.visible_buf.clear();
+                false
+            }
+            GreetdEvent::AuthFailed(msg) => {
+                self.awaiting_prompt_answer = false;
+                self.auth = AuthState::Invalid;
+                self.failed_attempts = self.failed_attempts.saturating_add(1);
+                self.last_failure = Some(msg);
+                self.prompt = None;
+                self.input_mode = InputMode::Password;
+                self.password.clear();
+                self.visible_buf.clear();
+                self.auth_idle_at = Some(now + self.fail_timeout);
+                true
+            }
+            GreetdEvent::Error(msg) | GreetdEvent::Fatal(msg) => {
+                self.awaiting_prompt_answer = false;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
+                self.error_banner = Some(msg);
+                self.prompt = None;
+                self.input_mode = InputMode::Password;
+                self.password.clear();
+                self.visible_buf.clear();
+                true
+            }
+            GreetdEvent::Cancelled => {
+                self.awaiting_prompt_answer = false;
+                self.auth = AuthState::Idle;
+                self.auth_idle_at = None;
+                self.prompt = None;
+                self.input_mode = InputMode::Password;
+                self.password.clear();
+                self.visible_buf.clear();
+                true
+            }
+        }
+    }
+
+    /// Handle a key press event.
+    pub fn on_key(
+        &mut self,
+        keysym: Keysym,
+        utf8: Option<&str>,
+        mods: KeyModifiers,
+        now: Instant,
+    ) -> UiAction {
+        // Esc always works, even while Validating, so in-flight auth can be cancelled.
+        if keysym == Keysym::Escape {
+            return self.handle_escape(now);
+        }
+
+        // Quick keys (when not holding Ctrl/Alt/Logo, and not validating).
+        if self.auth != AuthState::Validating && !mods.ctrl && !mods.alt && !mods.logo {
+            if self.bindings.cycle_user == Some(keysym) {
+                return self.cycle_user(1);
+            }
+            if self.bindings.cycle_session == Some(keysym) {
+                return self.cycle_session(1);
+            }
+            if self.bindings.focus_power == Some(keysym) {
+                return self.focus_power_bar();
+            }
+        }
+
+        // Focus traversal: Tab / Shift+Tab (ISO_Left_Tab).
+        if keysym == Keysym::ISO_Left_Tab || (keysym == Keysym::Tab && mods.shift) {
+            return self.move_focus(-1);
+        }
+        if keysym == Keysym::Tab {
+            return self.move_focus(1);
+        }
+
+        if self.auth == AuthState::Validating {
+            return UiAction::None;
+        }
+
+        match self.focus {
+            FocusTarget::Input => self.handle_input_key(keysym, utf8, mods, now),
+            FocusTarget::UserPill => self.handle_user_pill_key(keysym),
+            FocusTarget::SessionPill => self.handle_session_pill_key(keysym),
+            FocusTarget::PowerButton(idx) => self.handle_power_key(idx, keysym, now),
+        }
+    }
+
+    /// Focus the input field directly (e.g. from a pointer click).
+    pub fn focus_input(&mut self) -> UiAction {
+        let changed =
+            self.focus != FocusTarget::Input || self.pending_power_confirm.take().is_some();
+        self.focus = FocusTarget::Input;
+        if changed {
+            UiAction::Redraw
+        } else {
+            UiAction::None
+        }
+    }
+
+    /// Activate the user pill (focus it and cycle user, or enter manual mode if `"Other..."`).
+    pub fn activate_user_pill(&mut self) -> UiAction {
+        self.pending_power_confirm = None;
+        self.focus = FocusTarget::UserPill;
+        if self.is_on_other_slot() {
+            return self.enter_manual_username();
+        }
+        self.cycle_user(1)
+    }
+
+    /// Activate the session pill (focus it and cycle session).
+    pub fn activate_session_pill(&mut self) -> UiAction {
+        self.pending_power_confirm = None;
+        self.focus = FocusTarget::SessionPill;
+        self.cycle_session(1)
+    }
+
+    /// Cycle the user selection by `delta` (`+1` forward, `-1` backward).
+    /// Includes the `"Other..."` slot when `allow_manual` is enabled.
+    pub fn cycle_user(&mut self, delta: i32) -> UiAction {
+        if !self.show_user_pill() {
+            return UiAction::None;
+        }
+        self.pending_power_confirm = None;
+
+        let n_users = if self.show_users { self.users.len() } else { 0 };
+        if n_users == 0 {
+            if self.allow_manual {
+                return self.enter_manual_username();
+            }
+            return UiAction::None;
+        }
+
+        let total_slots = n_users + usize::from(self.allow_manual);
+        if total_slots <= 1 {
+            return UiAction::None;
+        }
+
+        let current_slot = self.selected_user.unwrap_or(n_users);
+        let step = delta.rem_euclid(total_slots as i32) as usize;
+        let next_slot = (current_slot + step) % total_slots;
+
+        if next_slot < n_users {
+            let changed = self.selected_user != Some(next_slot);
+            self.selected_user = Some(next_slot);
+            self.manual_username = None;
+            if self.input_mode == InputMode::ManualUsername {
+                self.visible_buf.clear();
+                self.input_mode = InputMode::Password;
+            }
+            if changed {
+                self.password.clear();
+                return UiAction::UserChanged {
+                    username: self.users[next_slot].username.clone(),
+                };
+            }
+            UiAction::Redraw
+        } else {
+            // Landed on the `"Other..."` virtual slot.
+            self.selected_user = None;
+            self.manual_username = None;
+            self.password.clear();
+            UiAction::Redraw
+        }
+    }
+
+    /// Cycle the session selection by `delta` (`+1` forward, `-1` backward).
+    pub fn cycle_session(&mut self, delta: i32) -> UiAction {
+        let len = self.sessions.len();
+        if len == 0 {
+            return UiAction::None;
+        }
+        self.pending_power_confirm = None;
+        let current = self.selected_session.unwrap_or(0);
+        let step = delta.rem_euclid(len as i32) as usize;
+        let next = (current + step) % len;
+        self.selected_session = Some(next);
+        UiAction::Redraw
+    }
+
+    /// Activate power button `idx` (respecting inline 2-press confirm).
+    pub fn activate_power_button(&mut self, idx: usize, now: Instant) -> UiAction {
+        let Some(&action) = self.power_actions.get(idx) else {
+            return UiAction::None;
+        };
+        self.focus = FocusTarget::PowerButton(idx);
+
+        let needs_confirm = self.power_confirm.get(idx).copied().unwrap_or(false);
+        if !needs_confirm {
+            self.pending_power_confirm = None;
+            return UiAction::RunPower(action);
+        }
+
+        if let Some((armed_idx, deadline)) = self.pending_power_confirm {
+            if armed_idx == idx && now < deadline {
+                self.pending_power_confirm = None;
+                return UiAction::RunPower(action);
+            }
+        }
+
+        self.pending_power_confirm = Some((idx, now + POWER_CONFIRM_TIMEOUT));
+        UiAction::Redraw
+    }
+
+    /// Clear any armed inline power confirmation (e.g. pointer click outside controls).
+    pub fn clear_pending_power_confirm(&mut self) -> UiAction {
+        if self.pending_power_confirm.take().is_some() {
+            UiAction::Redraw
+        } else {
+            UiAction::None
+        }
+    }
+
+    /// Enter `ManualUsername` editing mode on the input field.
+    pub fn enter_manual_username(&mut self) -> UiAction {
+        if !self.allow_manual {
+            return UiAction::None;
+        }
+        self.pending_power_confirm = None;
+        self.previous_user_before_manual = Some((self.selected_user, self.manual_username.clone()));
+        self.visible_buf = self.manual_username.clone().unwrap_or_default();
+        self.input_mode = InputMode::ManualUsername;
+        self.focus = FocusTarget::Input;
+        self.input_state = InputState::Idle;
+        UiAction::Redraw
+    }
+
+    fn is_on_other_slot(&self) -> bool {
+        self.allow_manual && self.selected_user.is_none() && self.manual_username.is_none()
+    }
+
+    fn focus_power_bar(&mut self) -> UiAction {
+        if self.power_actions.is_empty() {
+            return UiAction::None;
+        }
+        self.pending_power_confirm = None;
+        self.focus = match self.focus {
+            FocusTarget::PowerButton(i) => {
+                FocusTarget::PowerButton((i + 1) % self.power_actions.len())
+            }
+            _ => FocusTarget::PowerButton(0),
+        };
+        UiAction::Redraw
+    }
+
+    fn move_focus(&mut self, delta: i32) -> UiAction {
+        let targets = self.focus_targets();
+        if targets.is_empty() {
+            return UiAction::None;
+        }
+        self.pending_power_confirm = None;
+        let current = targets.iter().position(|&t| t == self.focus).unwrap_or(0);
+        let step = delta.rem_euclid(targets.len() as i32) as usize;
+        self.focus = targets[(current + step) % targets.len()];
+        UiAction::Redraw
+    }
+
+    fn handle_escape(&mut self, now: Instant) -> UiAction {
+        self.pending_power_confirm = None;
+        self.focus = FocusTarget::Input;
+
+        let was_in_flight = self.auth == AuthState::Validating || self.awaiting_prompt_answer;
+
+        if self.input_mode == InputMode::ManualUsername {
+            if let Some((prev_idx, prev_manual)) = self.previous_user_before_manual.take() {
+                self.selected_user = prev_idx;
+                self.manual_username = prev_manual;
+            }
+            self.visible_buf.clear();
+            if self.current_username().is_some() {
+                self.input_mode = InputMode::Password;
+            }
+        }
+
+        self.password.clear();
+        self.visible_buf.clear();
+        self.input_state = InputState::Clear;
+        self.clear_at = None;
+        self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
+
+        if was_in_flight {
+            self.auth = AuthState::Idle;
+            self.auth_idle_at = None;
+            self.awaiting_prompt_answer = false;
+            self.prompt = None;
+            self.input_mode = InputMode::Password;
+            return UiAction::CancelAuth;
+        }
+
+        UiAction::Redraw
+    }
+
+    fn handle_input_key(
+        &mut self,
+        keysym: Keysym,
+        utf8: Option<&str>,
+        mods: KeyModifiers,
+        now: Instant,
+    ) -> UiAction {
+        match keysym {
+            Keysym::Return | Keysym::KP_Enter => return self.submit_input(),
+            Keysym::j | Keysym::m | Keysym::d if mods.ctrl => return self.submit_input(),
+            Keysym::BackSpace | Keysym::Delete if mods.ctrl => self.clear_active_buffer(now),
+            Keysym::c | Keysym::u | Keysym::a if mods.ctrl => self.clear_active_buffer(now),
+            Keysym::BackSpace | Keysym::Delete => self.pop_char(now),
+            Keysym::Caps_Lock
+            | Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Meta_L
+            | Keysym::Meta_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R => {
+                self.input_state = InputState::Neutral;
+                self.clear_at = Some(now + self.clear_after);
+            }
+            _ => {
+                let Some(text) = utf8.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                else {
+                    return UiAction::None;
+                };
+                if !self.push_text(text, now) {
+                    return UiAction::None;
+                }
+            }
+        }
+        self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
+        UiAction::Redraw
+    }
+
+    fn handle_user_pill_key(&mut self, keysym: Keysym) -> UiAction {
+        match keysym {
+            Keysym::Left | Keysym::Up => self.cycle_user(-1),
+            Keysym::Right | Keysym::Down => self.cycle_user(1),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                if self.is_on_other_slot() {
+                    self.enter_manual_username()
+                } else {
+                    self.cycle_user(1)
+                }
+            }
+            Keysym::e | Keysym::E if self.allow_manual => self.enter_manual_username(),
+            _ => UiAction::None,
+        }
+    }
+
+    fn handle_session_pill_key(&mut self, keysym: Keysym) -> UiAction {
+        match keysym {
+            Keysym::Left | Keysym::Up => self.cycle_session(-1),
+            Keysym::Right | Keysym::Down | Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                self.cycle_session(1)
+            }
+            _ => UiAction::None,
+        }
+    }
+
+    fn handle_power_key(&mut self, idx: usize, keysym: Keysym, now: Instant) -> UiAction {
+        let len = self.power_actions.len();
+        if len == 0 {
+            return UiAction::None;
+        }
+        match keysym {
+            Keysym::Left | Keysym::Up => {
+                self.pending_power_confirm = None;
+                self.focus = FocusTarget::PowerButton((idx + len - 1) % len);
+                UiAction::Redraw
+            }
+            Keysym::Right | Keysym::Down => {
+                self.pending_power_confirm = None;
+                self.focus = FocusTarget::PowerButton((idx + 1) % len);
+                UiAction::Redraw
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                self.activate_power_button(idx, now)
+            }
+            _ => UiAction::None,
+        }
+    }
+
+    fn submit_input(&mut self) -> UiAction {
+        if self.input_mode == InputMode::ManualUsername {
+            let trimmed = self.visible_buf.trim().to_owned();
+            if trimmed.is_empty() {
+                return UiAction::None;
+            }
+            self.selected_user = None;
+            self.manual_username = Some(trimmed.clone());
+            self.previous_user_before_manual = None;
+            self.visible_buf.clear();
+            self.password.clear();
+            self.input_mode = InputMode::Password;
+            self.input_state = InputState::Idle;
+            self.input_idle_at = None;
+            self.clear_at = None;
+            return UiAction::UserChanged { username: trimmed };
+        }
+
+        let (session_cmd, session_env) = self
+            .current_session()
+            .map(|s| (s.cmd.clone(), s.env.clone()))
+            .unwrap_or_default();
+
+        if self.awaiting_prompt_answer {
+            self.awaiting_prompt_answer = false;
+            self.auth = AuthState::Validating;
+            self.input_state = InputState::Idle;
+            self.input_idle_at = None;
+            self.clear_at = None;
+            self.auth_idle_at = None;
+            return match self.input_mode {
+                InputMode::VisiblePrompt => {
+                    let text = std::mem::take(&mut self.visible_buf);
+                    self.input_mode = InputMode::Password;
+                    UiAction::SubmitAnswer {
+                        response: Some(text),
+                        secret: None,
+                        session_cmd,
+                        session_env,
+                    }
+                }
+                InputMode::Password => {
+                    let secret = self.password.take();
+                    UiAction::SubmitAnswer {
+                        response: None,
+                        secret: Some(secret),
+                        session_cmd,
+                        session_env,
+                    }
+                }
+                InputMode::ManualUsername => unreachable!(),
+            };
+        }
+
+        let Some(username) = self.current_username().map(ToOwned::to_owned) else {
+            if self.allow_manual {
+                return self.enter_manual_username();
+            }
+            self.error_banner = Some("No user selected".to_owned());
+            return UiAction::Redraw;
+        };
+
+        let secret = self.password.take();
+        self.auth = AuthState::Validating;
+        self.input_state = InputState::Idle;
+        self.input_idle_at = None;
+        self.clear_at = None;
+        self.auth_idle_at = None;
+        UiAction::SubmitPassword {
+            username,
+            secret,
+            session_cmd,
+            session_env,
+        }
+    }
+
+    fn clear_active_buffer(&mut self, _now: Instant) {
+        match self.input_mode {
+            InputMode::Password => self.password.clear(),
+            InputMode::VisiblePrompt | InputMode::ManualUsername => self.visible_buf.clear(),
+        }
+        self.input_state = InputState::Clear;
+        self.clear_at = None;
+    }
+
+    fn pop_char(&mut self, now: Instant) {
+        let empty = match self.input_mode {
+            InputMode::Password => {
+                self.password.pop_char();
+                self.password.is_empty()
+            }
+            InputMode::VisiblePrompt | InputMode::ManualUsername => {
+                self.visible_buf.pop();
+                self.visible_buf.is_empty()
+            }
+        };
+        self.keystrokes += 1;
+        if empty {
+            self.input_state = InputState::Clear;
+            self.clear_at = None;
+        } else {
+            self.input_state = InputState::Backspace;
+            self.clear_at = Some(now + self.clear_after);
+            self.advance_highlight();
+        }
+    }
+
+    fn push_text(&mut self, text: &str, now: Instant) -> bool {
+        let accepted = match self.input_mode {
+            InputMode::Password => self.password.push_str(text),
+            InputMode::VisiblePrompt | InputMode::ManualUsername => {
+                if self.visible_buf.len() + text.len() <= 256 {
+                    self.visible_buf.push_str(text);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if accepted {
+            self.keystrokes += 1;
+            self.input_state = InputState::Letter;
+            self.clear_at = Some(now + self.clear_after);
+            self.advance_highlight();
+        }
+        accepted
+    }
+
+    fn advance_highlight(&mut self) {
+        // xorshift64* for deterministic, dependency-free highlight jumps (1/4 to 3/4 of a turn).
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let r = ((x.wrapping_mul(0x2545_f491_4f6c_dd1d)) >> 32) as u32;
+        self.highlight_start = (self.highlight_start + (r % 1024) + 512) % 2048;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn user(name: &str, display: &str, uid: u32) -> UserEntry {
+        UserEntry {
+            username: name.into(),
+            display_name: display.into(),
+            uid,
+            home: PathBuf::from(format!("/home/{name}")),
+            shell: PathBuf::from("/bin/bash"),
+        }
+    }
+
+    fn session(id: &str, name: &str, cmd: &str) -> Session {
+        Session {
+            id: id.into(),
+            name: name.into(),
+            cmd: vec![cmd.into()],
+            env: vec!["XDG_SESSION_TYPE=wayland".into()],
+            desktop_names: vec![name.into()],
+        }
+    }
+
+    fn base_state() -> GreeterState {
+        let mut cfg = Config::default();
+        cfg.power.confirm = true;
+        GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice", 1000), user("bob", "Bob", 1001)],
+            vec![
+                session("swayward.desktop", "Swayward", "swayward"),
+                session("niri.desktop", "Niri", "niri"),
+            ],
+            vec![
+                PowerAction::Suspend,
+                PowerAction::Reboot,
+                PowerAction::Poweroff,
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn tab_and_shift_tab_traverse_and_wrap() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        assert_eq!(st.focus, FocusTarget::Input);
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::UserPill);
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::SessionPill);
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(0));
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(1));
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(2));
+        st.on_key(Keysym::Tab, None, none, now);
+        assert_eq!(st.focus, FocusTarget::Input);
+
+        // Shift+Tab (both ISO_Left_Tab and Tab+shift) wraps backward.
+        st.on_key(Keysym::ISO_Left_Tab, None, shift, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(2));
+        st.on_key(Keysym::Tab, None, shift, now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(1));
+    }
+
+    #[test]
+    fn tab_skips_hidden_controls() {
+        let mut cfg = Config::default();
+        cfg.user.show_users = false;
+        cfg.user.allow_manual = false;
+        let mut st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![],
+            vec![],
+            vec![PowerAction::Reboot],
+            None,
+        );
+        let now = Instant::now();
+        assert!(!st.show_user_pill());
+        assert!(!st.show_session_pill());
+        assert_eq!(st.focus, FocusTarget::Input);
+
+        st.on_key(Keysym::Tab, None, KeyModifiers::default(), now);
+        assert_eq!(st.focus, FocusTarget::PowerButton(0));
+        st.on_key(Keysym::Tab, None, KeyModifiers::default(), now);
+        assert_eq!(st.focus, FocusTarget::Input);
+    }
+
+    #[test]
+    fn user_and_session_cycling_with_arrows_and_quick_keys() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        assert_eq!(st.current_username(), Some("alice"));
+        // Quick key F2 cycles user -> bob -> Other... -> alice.
+        match st.on_key(Keysym::F2, None, none, now) {
+            UiAction::UserChanged { username } => assert_eq!(username, "bob"),
+            other => panic!("expected UserChanged, got {other:?}"),
+        }
+        // Next F2 lands on "Other..."
+        assert!(matches!(
+            st.on_key(Keysym::F2, None, none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        // Next F2 wraps back to alice.
+        match st.on_key(Keysym::F2, None, none, now) {
+            UiAction::UserChanged { username } => assert_eq!(username, "alice"),
+            other => panic!("expected UserChanged, got {other:?}"),
+        }
+
+        // Quick key F3 cycles session.
+        assert_eq!(st.session_pill_label(), Some("Swayward"));
+        assert!(matches!(
+            st.on_key(Keysym::F3, None, none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.session_pill_label(), Some("Niri"));
+
+        // Quick key F10 focuses power bar.
+        assert!(matches!(
+            st.on_key(Keysym::F10, None, none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.focus, FocusTarget::PowerButton(0));
+
+        // Arrows on SessionPill cycle sessions.
+        st.focus = FocusTarget::SessionPill;
+        st.on_key(Keysym::Left, None, none, now);
+        assert_eq!(st.session_pill_label(), Some("Swayward"));
+    }
+
+    #[test]
+    fn manual_username_entry_confirm_and_cancel() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        assert_eq!(st.current_username(), Some("alice"));
+        st.focus = FocusTarget::UserPill;
+        // Press 'e' on UserPill to enter ManualUsername mode.
+        assert!(matches!(
+            st.on_key(Keysym::e, Some("e"), none, now),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        assert_eq!(st.auth_view().visible_text, Some(""));
+        assert_eq!(st.auth_view().prompt_override, Some("Username"));
+
+        // Type "charlie"
+        for ch in "charlie".chars() {
+            let s = ch.to_string();
+            st.on_key(Keysym::from(ch as u32), Some(&s), none, now);
+        }
+        assert_eq!(st.auth_view().visible_text, Some("charlie"));
+
+        // Esc cancels and restores previous user ("alice").
+        st.on_key(Keysym::Escape, None, none, now);
+        assert_eq!(st.input_mode, InputMode::Password);
+        assert_eq!(st.current_username(), Some("alice"));
+        assert_eq!(st.auth_view().visible_text, None);
+
+        // Now navigate to "Other..." and press Enter to enter manual mode, type "dave", Enter
+        // confirms.
+        st.focus = FocusTarget::UserPill;
+        st.on_key(Keysym::Right, None, none, now); // bob
+        st.on_key(Keysym::Right, None, none, now); // Other...
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        st.on_key(Keysym::Return, None, none, now);
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        assert_eq!(st.focus, FocusTarget::Input);
+
+        for ch in "dave".chars() {
+            let s = ch.to_string();
+            st.on_key(Keysym::from(ch as u32), Some(&s), none, now);
+        }
+        match st.on_key(Keysym::Return, None, none, now) {
+            UiAction::UserChanged { username } => assert_eq!(username, "dave"),
+            other => panic!("expected UserChanged, got {other:?}"),
+        }
+        assert_eq!(st.input_mode, InputMode::Password);
+        assert_eq!(st.current_username(), Some("dave"));
+        assert_eq!(st.user_pill_label(), "dave");
+        assert_eq!(st.auth_view().visible_text, None);
+    }
+
+    #[test]
+    fn inline_two_press_power_confirm_and_expiry() {
+        let mut st = base_state();
+        let t0 = Instant::now();
+        let none = KeyModifiers::default();
+
+        st.focus = FocusTarget::PowerButton(1); // Reboot
+        assert_eq!(st.power_button_label(1), Some("Reboot"));
+
+        // 1st press arms confirm for 3s.
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, t0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.power_button_label(1), Some("Reboot?"));
+        assert_eq!(st.next_deadline(), Some(t0 + POWER_CONFIRM_TIMEOUT));
+
+        // 2nd press within 3s fires RunPower(Reboot).
+        let t1 = t0 + Duration::from_secs(1);
+        match st.on_key(Keysym::Return, None, none, t1) {
+            UiAction::RunPower(PowerAction::Reboot) => {}
+            other => panic!("expected RunPower(Reboot), got {other:?}"),
+        }
+        assert_eq!(st.power_button_label(1), Some("Reboot"));
+
+        // Arm again and let 3s expire via tick().
+        st.on_key(Keysym::space, Some(" "), none, t1);
+        assert_eq!(st.power_button_label(1), Some("Reboot?"));
+        assert!(!st.tick(t1 + Duration::from_secs(2)));
+        assert_eq!(st.power_button_label(1), Some("Reboot?"));
+        assert!(st.tick(t1 + POWER_CONFIRM_TIMEOUT));
+        assert_eq!(st.power_button_label(1), Some("Reboot"));
+
+        // Arm again and clear with Esc.
+        st.on_key(Keysym::Return, None, none, t1);
+        assert_eq!(st.power_button_label(1), Some("Reboot?"));
+        st.on_key(Keysym::Escape, None, none, t1);
+        assert_eq!(st.power_button_label(1), Some("Reboot"));
+        assert_eq!(st.focus, FocusTarget::Input);
+    }
+
+    #[test]
+    fn auth_view_focus_and_visible_text_modes() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // Password mode, focused.
+        assert!(st.auth_view().focused);
+        assert_eq!(st.auth_view().visible_text, None);
+        st.on_key(Keysym::a, Some("a"), none, now);
+        assert_eq!(st.auth_view().password_len, 1);
+        assert_eq!(st.auth_view().visible_text, None);
+
+        // Move focus to UserPill -> focused: false.
+        st.on_key(Keysym::Tab, None, none, now);
+        assert!(!st.auth_view().focused);
+
+        // Visible PAM prompt -> focused: true, visible_text: Some(...), prompt_override: Some(...)
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: false,
+                message: "OTP code:".into(),
+            },
+            now,
+        );
+        assert!(st.auth_view().focused);
+        assert_eq!(st.auth_view().prompt_override, Some("OTP code:"));
+        assert_eq!(st.auth_view().visible_text, Some(""));
+
+        st.on_key(Keysym::_1, Some("1"), none, now);
+        st.on_key(Keysym::_2, Some("2"), none, now);
+        assert_eq!(st.auth_view().visible_text, Some("12"));
+
+        // Submitting visible prompt emits SubmitAnswer { response: Some("12"), secret: None, .. }.
+        match st.on_key(Keysym::Return, None, none, now) {
+            UiAction::SubmitAnswer {
+                response,
+                secret,
+                session_cmd,
+                ..
+            } => {
+                assert_eq!(response.as_deref(), Some("12"));
+                assert!(secret.is_none());
+                assert_eq!(session_cmd, vec!["swayward"]);
+            }
+            other => panic!("expected SubmitAnswer, got {other:?}"),
+        }
+        assert_eq!(st.auth, AuthState::Validating);
+
+        // Esc while Validating emits CancelAuth.
+        assert!(matches!(
+            st.on_key(Keysym::Escape, None, none, now),
+            UiAction::CancelAuth
+        ));
+        assert_eq!(st.auth, AuthState::Idle);
+    }
+
+    #[test]
+    fn space_types_into_password_and_ctrl_u_clears() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        st.on_key(Keysym::a, Some("a"), none, now);
+        st.on_key(Keysym::space, Some(" "), none, now);
+        st.on_key(Keysym::b, Some("b"), none, now);
+        assert_eq!(st.password_len(), 3);
+
+        st.on_key(Keysym::BackSpace, None, none, now);
+        assert_eq!(st.password_len(), 2);
+
+        st.on_key(Keysym::u, None, ctrl, now);
+        assert_eq!(st.password_len(), 0);
+        assert_eq!(st.input_state, InputState::Clear);
+    }
+
+    #[test]
+    fn template_resolution_covers_greeter_vars() {
+        let mut st = base_state();
+        st.prompt = Some("Enter PIN".into());
+        st.last_failure = Some("Bad password".into());
+        st.failed_attempts = 2;
+        st.layout_name = Some("English (US)".into());
+
+        let out = st.resolve_template(
+            "$USER|$DISPLAY_NAME|$SESSION|$PROMPT|$FAIL|$ATTEMPTS|$LAYOUT|$TIME",
+            (9, 5),
+        );
+        assert_eq!(
+            out,
+            "alice|Alice|Swayward|Enter PIN|Bad password|2|English (US)|09:05"
+        );
+    }
+}

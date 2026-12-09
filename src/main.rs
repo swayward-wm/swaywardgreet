@@ -5,6 +5,7 @@ pub mod greetd;
 pub mod power;
 pub mod sessions;
 pub mod state_file;
+pub mod ui;
 pub mod users;
 
 use std::io;
