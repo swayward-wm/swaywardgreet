@@ -1,10 +1,13 @@
+mod app;
 mod cli;
 pub mod config;
 pub mod fsutil;
 pub mod greetd;
 pub mod power;
+mod scale;
 pub mod sessions;
 pub mod state_file;
+mod surface;
 pub mod ui;
 pub mod users;
 
@@ -45,7 +48,7 @@ fn main() -> ExitCode {
     }
     init_logging(&cli);
     match &cli.command {
-        Some(Command::Validate) => return config::validate::run(&cli.config),
+        Some(Command::Validate) => config::validate::run(&cli.config),
         Some(Command::Sessions) => {
             let dirs: Vec<_> = sessions::DEFAULT_WAYLAND_DIRS
                 .iter()
@@ -54,17 +57,15 @@ fn main() -> ExitCode {
             for s in sessions::discover(&dirs, &[]) {
                 println!("{}\t{}\t{}", s.id, s.name, s.cmd.join(" "));
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
         Some(Command::Users) => {
             for u in users::discover(true) {
                 println!("{}\t{}\t{}", u.username, u.display_name, u.uid);
             }
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        _ => {}
+        None => app::run(&cli),
+        Some(Command::Completions { .. }) => unreachable!(),
     }
-    let what = "run";
-    tracing::error!("swaywardgreet {what}: not yet implemented");
-    ExitCode::FAILURE
 }

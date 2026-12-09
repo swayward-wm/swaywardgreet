@@ -1,0 +1,1979 @@
+//! Complete `swaywardgreet` Wayland application over `calloop`, connecting
+//! `swayward_ui::canvas::WidgetCanvas`, `src/ui/**`, `src/greetd.rs`, `src/config/**`,
+//! `src/sessions.rs`, `src/users.rs`, `src/state_file.rs`, and `src/power.rs`.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Context as _;
+use calloop::channel::{self, Sender as ChannelSender};
+use calloop::ping;
+use calloop::signals::{Signal, Signals};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, RegistrationToken};
+use smithay::utils::Point;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
+};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers, RepeatInfo,
+};
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
+use smithay_client_toolkit::seat::pointer::{
+    PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::xdg::window::{
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::WaylandSurface as _;
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use swayward_ui::animation::{Animation, Clock};
+use swayward_ui::config::Animations;
+use swayward_ui::egl::Gpu;
+use swayward_ui::render;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::{Connection, Proxy as _, QueueHandle};
+
+use crate::cli::{Cli, ShellRole};
+use crate::config::{Config, CustomSession, LoadError, PowerActionKind};
+use crate::greetd::{AuthResponse, GreetdClient, GreetdEvent, WakeCallback};
+use crate::power::{self, Outcome as PowerOutcome, PowerAction, SystemProbe};
+use crate::scale;
+use crate::sessions::{self, Session};
+use crate::state_file::{self, PersistedState};
+use crate::surface::{ActiveChange, ActiveOutputTracker, Images, OutputInfo, Role, Surface};
+use crate::ui::layout::CursorKind;
+use crate::ui::state::{power_action_from_kind, power_kind_from_action, GreeterState, KeyModifiers, UiAction};
+use crate::users;
+
+/// Redraw cadence while an animation is running (~60 Hz).
+const ANIM_FRAME: Duration = Duration::from_millis(16);
+
+/// Polling interval for config file mtime changes under `--preview`.
+const PREVIEW_POLL: Duration = Duration::from_millis(500);
+
+/// Default logical size for the `--preview` xdg window before the compositor configures one.
+const DEFAULT_PREVIEW_SIZE: (i32, i32) = (1280, 800);
+
+/// Resolved Wayland surface role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveShell {
+    Layer,
+    Xdg { fullscreen: bool },
+}
+
+/// Select the effective Wayland surface role from CLI flags and compositor globals.
+///
+/// - `--preview` always uses a normal `xdg-shell` window.
+/// - `--shell layer` requires `zwlr_layer_shell_v1` (errors if absent).
+/// - `--shell xdg` forces a fullscreen `xdg-shell` window.
+/// - Default auto-selects `wlr-layer-shell-v1` if advertised, else fullscreen `xdg-shell`.
+pub fn select_shell(
+    requested: Option<ShellRole>,
+    preview: bool,
+    has_layer_shell: bool,
+) -> anyhow::Result<EffectiveShell> {
+    if preview {
+        return Ok(EffectiveShell::Xdg { fullscreen: false });
+    }
+    match requested {
+        Some(ShellRole::Layer) => {
+            if has_layer_shell {
+                Ok(EffectiveShell::Layer)
+            } else {
+                anyhow::bail!(
+                    "--shell layer requested, but compositor does not advertise zwlr_layer_shell_v1"
+                );
+            }
+        }
+        Some(ShellRole::Xdg) => Ok(EffectiveShell::Xdg { fullscreen: true }),
+        None => {
+            if has_layer_shell {
+                Ok(EffectiveShell::Layer)
+            } else {
+                Ok(EffectiveShell::Xdg { fullscreen: true })
+            }
+        }
+    }
+}
+
+/// Result sent from a background power-action thread back to the calloop event loop.
+struct PowerResult {
+    action: PowerAction,
+    outcome: Result<PowerOutcome, String>,
+}
+
+/// Whole-screen fade-in animation state.
+struct FadeIn {
+    clock: Clock,
+    opacity: Option<Animation>,
+    config: Animations,
+}
+
+impl FadeIn {
+    fn new(config: Animations, no_fade_in: bool) -> Self {
+        let mut f = Self {
+            clock: Clock::default(),
+            opacity: None,
+            config,
+        };
+        if !no_fade_in {
+            f.start();
+        }
+        f
+    }
+
+    fn start(&mut self) {
+        self.clock.clear();
+        let cfg = self.config.get(self.config.fade_in);
+        if cfg.off {
+            self.opacity = None;
+            return;
+        }
+        let anim = Animation::new(self.clock.clone(), 0.0, 1.0, 0.0, cfg);
+        if !anim.is_done() {
+            self.opacity = Some(anim);
+        }
+    }
+
+    fn set_config(&mut self, config: Animations) {
+        self.config = config;
+    }
+
+    fn tick_clock(&mut self) {
+        self.clock.clear();
+    }
+
+    fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    fn opacity(&self) -> f32 {
+        self.opacity
+            .as_ref()
+            .map_or(1.0, |a| a.clamped_value().clamp(0.0, 1.0) as f32)
+    }
+
+    fn is_animating(&self) -> bool {
+        self.opacity.as_ref().is_some_and(|a| !a.is_done())
+    }
+}
+
+/// Preview config live-reload watcher state.
+struct PreviewWatcher {
+    config_path: PathBuf,
+    files: Vec<PathBuf>,
+    stamps: Vec<Option<SystemTime>>,
+}
+
+impl PreviewWatcher {
+    fn new(config_path: PathBuf, files: Vec<PathBuf>) -> Self {
+        let stamps = file_stamps(&files);
+        Self {
+            config_path,
+            files,
+            stamps,
+        }
+    }
+}
+
+fn file_stamps(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    files
+        .iter()
+        .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+/// xkb's Control is real modifier bit 2.
+const MOD_CONTROL: u32 = 1 << 2;
+
+/// Whether Ctrl is held or latched (sticky keys), not locked.
+fn ctrl_active(modifiers: Modifiers, raw: RawModifiers) -> bool {
+    modifiers.ctrl && (raw.depressed | raw.latched) & MOD_CONTROL != 0
+}
+
+#[derive(Default)]
+struct KeyboardState {
+    modifiers: Modifiers,
+    ctrl: bool,
+    layout: u32,
+    layout_names: Vec<String>,
+    last_input: u64,
+    initial_modifiers_pending: bool,
+    focus: Option<wl_surface::WlSurface>,
+}
+
+fn active_keyboard<'a>(
+    keyboards: impl Iterator<Item = &'a KeyboardState>,
+) -> Option<&'a KeyboardState> {
+    keyboards.max_by_key(|k| (k.last_input, !k.layout_names.is_empty()))
+}
+
+/// Client-side key repeater for BackSpace, Delete, and arrow keys.
+#[derive(Default)]
+struct Repeater {
+    info: Option<(Duration, Duration)>,
+    key: Option<(u32, RegistrationToken)>,
+}
+
+impl Repeater {
+    fn set_info(&mut self, info: RepeatInfo) {
+        self.info = match info {
+            RepeatInfo::Repeat { rate, delay } => Some((
+                Duration::from_millis(delay.into()),
+                Duration::from_micros(1_000_000 / u64::from(rate.get())),
+            )),
+            RepeatInfo::Disable => None,
+        };
+    }
+
+    fn start<D: 'static>(
+        &mut self,
+        handle: &LoopHandle<'static, D>,
+        code: u32,
+        mut tick: impl FnMut(&mut D) -> bool + 'static,
+    ) {
+        self.stop(handle);
+        let Some((delay, gap)) = self.info else {
+            return;
+        };
+        let token = handle.insert_source(Timer::from_duration(delay), move |_, _, data| {
+            if tick(data) {
+                TimeoutAction::ToDuration(gap)
+            } else {
+                TimeoutAction::Drop
+            }
+        });
+        if let Ok(token) = token {
+            self.key = Some((code, token));
+        }
+    }
+
+    fn release<D: 'static>(&mut self, handle: &LoopHandle<'static, D>, code: u32) {
+        if self.key.as_ref().is_some_and(|(held, _)| *held == code) {
+            self.stop(handle);
+        }
+    }
+
+    fn stop<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {
+        if let Some((_, token)) = self.key.take() {
+            handle.remove(token);
+        }
+    }
+}
+
+/// Keys that repeat while held (deletion and navigation arrows).
+fn repeats(keysym: Keysym) -> bool {
+    matches!(
+        keysym,
+        Keysym::BackSpace
+            | Keysym::Delete
+            | Keysym::Left
+            | Keysym::Right
+            | Keysym::Up
+            | Keysym::Down
+    )
+}
+
+/// Per-seat input devices and pointer tracking state.
+struct SeatInput {
+    seat: wl_seat::WlSeat,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    cursor_shape: Option<WpCursorShapeDeviceV1>,
+    keys: KeyboardState,
+    repeat: Repeater,
+    pointer_surface: Option<wl_surface::WlSurface>,
+    pointer_pos: (f64, f64),
+    pointer_enter_serial: Option<u32>,
+    last_cursor_kind: Option<CursorKind>,
+}
+
+impl SeatInput {
+    fn release_keyboard(&mut self, handle: &LoopHandle<'static, App>) {
+        self.repeat.stop(handle);
+        self.repeat = Repeater::default();
+        if let Some(keyboard) = self.keyboard.take() {
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+        }
+        self.keys = KeyboardState::default();
+    }
+
+    fn release_pointer(&mut self) {
+        self.pointer_surface = None;
+        self.pointer_enter_serial = None;
+        self.last_cursor_kind = None;
+        if let Some(dev) = self.cursor_shape.take() {
+            dev.destroy();
+        }
+        if let Some(pointer) = self.pointer.take() {
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
+    }
+}
+
+/// Main `swaywardgreet` Wayland application state.
+pub struct App {
+    conn: Connection,
+    handle: LoopHandle<'static, App>,
+    registry: RegistryState,
+    compositor: CompositorState,
+    outputs: OutputState,
+    seats: SeatState,
+    layer_shell: Option<LayerShell>,
+    _xdg_shell: Option<XdgShell>,
+    shell_mode: EffectiveShell,
+    scales: Option<scale::Managers>,
+    cursor_shape_manager: Option<CursorShapeManager>,
+
+    surfaces: Vec<Surface>,
+    active_output: ActiveOutputTracker,
+    inputs: Vec<SeatInput>,
+    input_clock: u64,
+
+    gpu: Gpu,
+    config: Config,
+    images: Images,
+    state: GreeterState,
+    fade: FadeIn,
+
+    greetd: GreetdClient,
+    power_tx: ChannelSender<PowerResult>,
+    state_dir: PathBuf,
+    preview: bool,
+    preview_watcher: Option<PreviewWatcher>,
+
+    /// Single unified calloop timer for state deadlines, animations, and clock minute ticks.
+    timer: Option<RegistrationToken>,
+    /// Last session id sent to `greetd` in eager mode.
+    last_eager_session_id: Option<String>,
+    /// Set when the event loop should exit.
+    exit: Option<ExitCode>,
+}
+
+/// Prevent core dumps or same-uid ptrace from exposing passwords in memory.
+fn harden_process() {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain syscalls with valid arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        libc::setrlimit(libc::RLIMIT_CORE, &zero);
+    }
+}
+
+/// Convert config [`CustomSession`] entries into [`Session`]s.
+fn custom_sessions_from_config(custom: &[CustomSession]) -> Vec<Session> {
+    custom
+        .iter()
+        .map(|c| {
+            let mut env = vec!["XDG_SESSION_TYPE=wayland".to_owned()];
+            if let Some(first) = c.desktop_names.first() {
+                env.push(format!("XDG_SESSION_DESKTOP={first}"));
+                env.push(format!("XDG_CURRENT_DESKTOP={}", c.desktop_names.join(":")));
+            }
+            Session {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                cmd: c.exec.clone(),
+                env,
+                desktop_names: c.desktop_names.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Resolve visible [`PowerAction`]s from config, gating `reboot-to-firmware` on EFI + logind
+/// support (unless an explicit command override is configured).
+fn resolve_power_actions(config: &Config) -> Vec<PowerAction> {
+    let probe = SystemProbe;
+    config
+        .power
+        .actions
+        .iter()
+        .copied()
+        .filter(|&kind| {
+            if kind == PowerActionKind::RebootToFirmware {
+                let has_override = config
+                    .power
+                    .overrides
+                    .get(&kind)
+                    .and_then(|o| o.command.as_ref())
+                    .is_some();
+                power::firmware_reboot_visible(&probe, has_override)
+            } else {
+                true
+            }
+        })
+        .map(power_action_from_kind)
+        .collect()
+}
+
+/// Load config from `path`, falling back to built-in defaults plus an error banner on failure,
+/// and returning the list of files to watch for `--preview` live reload.
+fn load_config_with_files(path: &Path) -> (Config, Option<String>, Vec<PathBuf>) {
+    match Config::load(path) {
+        Ok(parsed) => {
+            for w in &parsed.warnings {
+                tracing::warn!("{w}");
+            }
+            (parsed.config, None, parsed.includes)
+        }
+        Err(LoadError::Read { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!("no config at {path:?}; using the built-in defaults");
+            (Config::default(), None, vec![path.to_owned()])
+        }
+        Err(err) => {
+            let banner = err.banner();
+            tracing::error!("{banner}");
+            (Config::default(), Some(banner), vec![path.to_owned()])
+        }
+    }
+}
+
+/// Current local wall-clock `(hour, minute)` and duration until the next minute boundary.
+fn local_time_and_next_minute() -> ((u32, u32), Duration) {
+    // SAFETY: `time` and `localtime_r` operate on local stack structs.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return ((0, 0), Duration::from_secs(60));
+        }
+        let hour = tm.tm_hour.clamp(0, 23) as u32;
+        let min = tm.tm_min.clamp(0, 59) as u32;
+        let sec = tm.tm_sec.clamp(0, 59) as u64;
+        ((hour, min), Duration::from_secs(60 - sec))
+    }
+}
+
+fn setup_gpu(
+    conn: &Connection,
+    compositor: &CompositorState,
+    qh: &QueueHandle<App>,
+) -> anyhow::Result<Gpu> {
+    let mut gpu = Gpu::new(conn).context("failed to initialize EGL / GLES renderer")?;
+    // CRITICAL: initialize shared shaders, rounded-box shapes, and borders right after Gpu::new.
+    render::init(&mut gpu.renderer);
+    let scratch = compositor.create_surface(qh);
+    let checked = gpu.check_surface(&scratch);
+    scratch.destroy();
+    checked.context("EGL surface probe failed")?;
+    Ok(gpu)
+}
+
+/// Process a single [`GreetdEvent`] against `state`, persisting `state.kdl` on `AuthSucceeded`
+/// (unless `preview` is true) and returning `Some(ExitCode::SUCCESS)` on `SessionStarted`.
+pub fn process_greetd_event(
+    event: GreetdEvent,
+    state: &mut GreeterState,
+    config: &Config,
+    state_dir: &Path,
+    preview: bool,
+    now: Instant,
+) -> (bool, Option<ExitCode>) {
+    match event {
+        GreetdEvent::AuthSucceeded { ref username } => {
+            if !preview {
+                let persisted = PersistedState {
+                    last_user: config.user.remember_last.then(|| username.clone()),
+                    last_session: config
+                        .session
+                        .remember_last
+                        .then(|| state.current_session().map(|s| s.id.clone()))
+                        .flatten(),
+                };
+                state_file::save(state_dir, &persisted);
+            }
+            let redraw = state.on_greetd_event(event, now);
+            (redraw, None)
+        }
+        GreetdEvent::SessionStarted => {
+            let _ = state.on_greetd_event(event, now);
+            (false, Some(ExitCode::SUCCESS))
+        }
+        other => {
+            let redraw = state.on_greetd_event(other, now);
+            (redraw, None)
+        }
+    }
+}
+
+/// Entry point for running the Wayland greeter application.
+pub fn run(cli: &Cli) -> ExitCode {
+    harden_process();
+    match run_inner(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            tracing::error!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
+    let (config, config_banner, watched_files) = load_config_with_files(&cli.config);
+
+    let discovered_users = users::discover(config.user.show_users);
+    let custom_sessions = custom_sessions_from_config(&config.session.custom_sessions);
+    let discovered_sessions = sessions::discover(&config.session.wayland_dirs, &custom_sessions);
+    let power_actions = resolve_power_actions(&config);
+    let persisted = if cli.preview {
+        PersistedState::default()
+    } else {
+        state_file::load(&cli.state_dir)
+    };
+
+    let state = GreeterState::new(
+        &config,
+        &persisted,
+        discovered_users,
+        discovered_sessions,
+        power_actions,
+        config_banner,
+    );
+
+    if let Some(display) = &cli.display {
+        // SAFETY: still single-threaded before spawning worker threads.
+        unsafe { std::env::set_var("WAYLAND_DISPLAY", display) };
+    }
+    let conn = Connection::connect_to_env().with_context(|| {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_owned());
+        format!(
+            "error connecting to the Wayland display ($WAYLAND_DISPLAY: {}, $XDG_RUNTIME_DIR: {}); \
+             run inside a Wayland session, set WAYLAND_DISPLAY, or pass --display NAME",
+            var("WAYLAND_DISPLAY"),
+            var("XDG_RUNTIME_DIR"),
+        )
+    })?;
+    let (globals, queue) = registry_queue_init(&conn).context("error reading Wayland globals")?;
+    let qh: QueueHandle<App> = queue.handle();
+
+    let mut event_loop = EventLoop::<App>::try_new().context("failed to create calloop")?;
+    let handle = event_loop.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor is missing")?;
+    let layer_shell = LayerShell::bind(&globals, &qh).ok();
+    let shell_mode = select_shell(cli.shell, cli.preview, layer_shell.is_some())?;
+    let (layer_shell, xdg_shell) = match shell_mode {
+        EffectiveShell::Layer => (layer_shell, None),
+        EffectiveShell::Xdg { .. } => {
+            let xdg = XdgShell::bind(&globals, &qh)
+                .context("xdg-shell is missing; required for xdg/preview mode")?;
+            (None, Some(xdg))
+        }
+    };
+
+    let gpu = setup_gpu(&conn, &compositor, &qh)?;
+    let images = Images::load_all(&config.widgets);
+
+    // Wake calloop immediately when the greetd worker emits an event.
+    let (greetd_ping, greetd_ping_source) = ping::make_ping().context("calloop ping")?;
+    handle
+        .insert_source(greetd_ping_source, |_, _, app| {
+            app.drain_greetd_events();
+        })
+        .map_err(|e| anyhow::anyhow!("insert greetd ping source: {}", e.error))?;
+    let wake: WakeCallback = Box::new(move || greetd_ping.ping());
+
+    let greetd = if cli.preview {
+        GreetdClient::mock(Some(wake))
+    } else {
+        GreetdClient::connect_env(Some(wake))
+            .context("failed to connect to greetd ($GREETD_SOCK)")?
+    };
+
+    // Background power-action result channel.
+    let (power_tx, power_rx) = channel::channel::<PowerResult>();
+    handle
+        .insert_source(power_rx, |event, _, app| {
+            if let channel::Event::Msg(res) = event {
+                app.on_power_result(res);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("insert power channel: {}", e.error))?;
+
+    // Clean exit on SIGINT / SIGTERM.
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("signal handler")?;
+    let preview_flag = cli.preview;
+    handle
+        .insert_source(signals, move |event, _, app| {
+            tracing::info!("received {:?}; exiting", event.signal());
+            app.exit = Some(if preview_flag {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        })
+        .map_err(|e| anyhow::anyhow!("insert signals source: {}", e.error))?;
+
+    let fade = FadeIn::new(config.animations, cli.no_fade_in);
+    let preview_watcher = cli
+        .preview
+        .then(|| PreviewWatcher::new(cli.config.clone(), watched_files));
+
+    let mut app = App {
+        conn: conn.clone(),
+        handle: handle.clone(),
+        registry: RegistryState::new(&globals),
+        compositor,
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        layer_shell,
+        _xdg_shell: xdg_shell,
+        shell_mode,
+        scales: scale::Managers::bind(&globals, &qh),
+        cursor_shape_manager: CursorShapeManager::bind(&globals, &qh).ok(),
+        surfaces: Vec::new(),
+        active_output: ActiveOutputTracker::new(),
+        inputs: Vec::new(),
+        input_clock: 0,
+        gpu,
+        config,
+        images,
+        state,
+        fade,
+        greetd,
+        power_tx,
+        state_dir: cli.state_dir.clone(),
+        preview: cli.preview,
+        preview_watcher,
+        timer: None,
+        last_eager_session_id: None,
+        exit: None,
+    };
+
+    WaylandSource::new(conn.clone(), queue)
+        .insert(handle.clone())
+        .map_err(|e| anyhow::anyhow!("insert WaylandSource: {}", e.error))?;
+
+    // Initial roundtrip so outputs (names/descriptions/scales) and seats are known.
+    dispatch(&mut event_loop, &mut app, Some(Duration::ZERO))?;
+    conn.roundtrip().context("Wayland initial roundtrip")?;
+    dispatch(&mut event_loop, &mut app, Some(Duration::ZERO))?;
+
+    // Create surfaces according to the selected role.
+    match app.shell_mode {
+        EffectiveShell::Layer => {
+            let outputs: Vec<wl_output::WlOutput> = app.outputs.outputs().collect();
+            for output in outputs {
+                app.add_layer_surface(&qh, output);
+            }
+        }
+        EffectiveShell::Xdg { fullscreen } => {
+            app.create_xdg_surface(&qh, fullscreen, cli.preview_output.clone());
+        }
+    }
+
+    // Eager greetd session creation (opt-in for fingerprint/smartcard-first PAM stacks).
+    app.maybe_start_eager_session();
+
+    // Under `--preview`, poll watched config files for live reload.
+    if app.preview_watcher.is_some() {
+        handle
+            .insert_source(Timer::from_duration(PREVIEW_POLL), |_, _, app| {
+                app.poll_preview_config();
+                TimeoutAction::ToDuration(PREVIEW_POLL)
+            })
+            .map_err(|e| anyhow::anyhow!("insert preview poll timer: {}", e.error))?;
+    }
+
+    app.reschedule_timer();
+
+    while app.exit.is_none() {
+        dispatch(&mut event_loop, &mut app, None)?;
+    }
+
+    Ok(app.exit.unwrap_or(ExitCode::FAILURE))
+}
+
+fn dispatch(
+    event_loop: &mut EventLoop<'static, App>,
+    app: &mut App,
+    timeout: Option<Duration>,
+) -> anyhow::Result<()> {
+    event_loop.dispatch(timeout, app)?;
+    if let Some(err) = app.conn.protocol_error() {
+        anyhow::bail!("Wayland protocol error: {err}");
+    }
+    Ok(())
+}
+
+impl App {
+    fn output_info(&self, output: &wl_output::WlOutput) -> OutputInfo {
+        self.outputs
+            .info(output)
+            .map(|info| OutputInfo {
+                name: info.name,
+                description: info.description,
+            })
+            .unwrap_or_default()
+    }
+
+    fn add_layer_surface(&mut self, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let Some(layer_shell) = &self.layer_shell else {
+            return;
+        };
+        if self.surfaces.iter().any(|s| s.output() == Some(&output)) {
+            return;
+        }
+        let wl_surface = self.compositor.create_surface(qh);
+        let layer_surface = layer_shell.create_layer_surface(
+            qh,
+            wl_surface,
+            Layer::Overlay,
+            Some("swaywardgreet"),
+            Some(&output),
+        );
+        layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_size(0, 0);
+
+        let mut surface = Surface::new(Role::Layer {
+            layer_surface,
+            output,
+        });
+        surface.fractional = self
+            .scales
+            .as_ref()
+            .map(|m| m.attach(surface.wl_surface(), qh));
+
+        let id = surface.surface_id();
+        let active_change = self.active_output.add(id);
+        let is_active = self.active_output.is_active(id);
+        surface.keyboard_exclusive = is_active;
+        if let Role::Layer {
+            ref layer_surface, ..
+        } = surface.role
+        {
+            layer_surface.set_keyboard_interactivity(if is_active {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            });
+            layer_surface.commit();
+        }
+        self.surfaces.push(surface);
+        if active_change.is_some() {
+            self.apply_active_change(active_change);
+        }
+    }
+
+    fn create_xdg_surface(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        fullscreen: bool,
+        preview_output: Option<String>,
+    ) {
+        let Some(xdg) = &self._xdg_shell else {
+            return;
+        };
+        let wl_surface = self.compositor.create_surface(qh);
+        let window = xdg.create_window(wl_surface, WindowDecorations::ServerDefault, qh);
+        if self.preview {
+            window.set_title("swaywardgreet preview");
+            window.set_app_id("swaywardgreet-preview");
+        } else {
+            window.set_title("swaywardgreet");
+            window.set_app_id("swaywardgreet");
+        }
+        if fullscreen {
+            window.set_fullscreen(None);
+        }
+        window.commit();
+
+        let info = OutputInfo {
+            name: preview_output,
+            description: None,
+        };
+        let mut surface = Surface::new(Role::Xdg { window, info });
+        surface.fractional = self
+            .scales
+            .as_ref()
+            .map(|m| m.attach(surface.wl_surface(), qh));
+        surface.canvas.size = DEFAULT_PREVIEW_SIZE.into();
+        let id = surface.surface_id();
+        self.active_output.add(id);
+        self.surfaces.push(surface);
+    }
+
+    /// Apply a change in `active_output` by updating `KeyboardInteractivity` on affected layer
+    /// surfaces (committing both old and new) and redrawing all outputs.
+    fn apply_active_change(&mut self, change: Option<ActiveChange>) {
+        let Some(change) = change else {
+            return;
+        };
+        if let Some(prev_id) = change.previous {
+            if let Some(s) = self.surfaces.iter_mut().find(|s| s.surface_id() == prev_id) {
+                s.set_keyboard_exclusive(false);
+            }
+        }
+        if let Some(curr_id) = change.current {
+            if let Some(s) = self.surfaces.iter_mut().find(|s| s.surface_id() == curr_id) {
+                s.set_keyboard_exclusive(true);
+            }
+        }
+        self.draw_all();
+    }
+
+    fn remove_surface_by_id(&mut self, id: u32) {
+        // Drop Surface first so EGLSurface/viewport drop before wl_surface.
+        self.surfaces.retain(|s| s.surface_id() != id);
+        let change = self.active_output.remove(id);
+        if change.is_some() {
+            self.apply_active_change(change);
+        }
+    }
+
+    /// Update a surface's preferred scale (called by `scale::ScaleData` or `CompositorHandler`).
+    pub fn set_scale(&mut self, surface: &wl_surface::WlSurface, scale: f64) {
+        let Some(index) = self.surfaces.iter().position(|s| s.wl_surface() == surface) else {
+            return;
+        };
+        let s = &mut self.surfaces[index];
+        s.scale_known = true;
+        if (s.canvas.scale - scale).abs() > f64::EPSILON {
+            s.canvas.scale = scale;
+            if s.configured {
+                self.reconfigure(index);
+            }
+        }
+    }
+
+    fn reconfigure(&mut self, index: usize) {
+        if !self.surfaces[index].configured {
+            return;
+        }
+        let info = match &self.surfaces[index].role {
+            Role::Layer { output, .. } => self.output_info(output),
+            Role::Xdg { info, .. } => info.clone(),
+        };
+        let surface = &mut self.surfaces[index];
+        surface.layout(&self.config, &info);
+        if let Err(err) = surface.ensure_egl(Some(&self.gpu)) {
+            tracing::error!("cannot create EGL surface for output: {err:#}");
+            return;
+        }
+        self.draw_surface(index);
+        self.reschedule_timer();
+    }
+
+    fn draw_surface(&mut self, index: usize) {
+        if self.exit.is_some() {
+            return;
+        }
+        self.fade.tick_clock();
+        let (time, _) = local_time_and_next_minute();
+        let active = self
+            .active_output
+            .is_active(self.surfaces[index].surface_id());
+        let opacity = self.fade.opacity();
+        let clock = self.fade.clock();
+        if let Err(err) = self.surfaces[index].draw(
+            &mut self.gpu,
+            &self.config,
+            &self.images,
+            &self.state,
+            clock,
+            opacity,
+            time,
+            active,
+        ) {
+            tracing::warn!("error drawing surface: {err:#}");
+        }
+    }
+
+    fn draw_all(&mut self) {
+        if self.exit.is_some() {
+            return;
+        }
+        self.fade.tick_clock();
+        let (time, _) = local_time_and_next_minute();
+        let opacity = self.fade.opacity();
+        let clock = self.fade.clock();
+        for surface in &mut self.surfaces {
+            let active = self.active_output.is_active(surface.surface_id());
+            if let Err(err) = surface.draw(
+                &mut self.gpu,
+                &self.config,
+                &self.images,
+                &self.state,
+                clock,
+                opacity,
+                time,
+                active,
+            ) {
+                tracing::warn!("error drawing surface: {err:#}");
+            }
+        }
+        self.reschedule_timer();
+    }
+
+    fn needs_anim_frames(&self) -> bool {
+        self.fade.is_animating()
+            || self
+                .surfaces
+                .iter()
+                .any(|s| s.canvas.has_active_animations())
+    }
+
+    /// Schedule a single unified calloop timer for the earliest deadline among:
+    /// - active animations (fade-in / widget animations at 60 Hz),
+    /// - `GreeterState::next_deadline()` (power confirm, input idle, auth fail, clear input),
+    /// - `WidgetCanvas::next_wake()` (input-field fade-out timer),
+    /// - next wall-clock minute boundary (for `$TIME` / `$TIME12`).
+    fn reschedule_timer(&mut self) {
+        if let Some(token) = self.timer.take() {
+            self.handle.remove(token);
+        }
+        if self.exit.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let (_, to_next_min) = local_time_and_next_minute();
+        let mut delay = to_next_min;
+
+        if self.needs_anim_frames() {
+            delay = delay.min(ANIM_FRAME);
+        }
+        if let Some(deadline) = self.state.next_deadline() {
+            delay = delay.min(deadline.saturating_duration_since(now));
+        }
+        let clock_now = self.fade.clock().now();
+        if let Some(wake) = self
+            .surfaces
+            .iter()
+            .filter_map(|s| s.canvas.next_wake())
+            .min()
+        {
+            delay = delay.min(wake.saturating_sub(clock_now));
+        }
+
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(delay), |_, _, app| {
+                app.timer = None;
+                app.on_timer_tick();
+                TimeoutAction::Drop
+            })
+            .ok();
+        self.timer = token;
+    }
+
+    fn on_timer_tick(&mut self) {
+        if self.exit.is_some() {
+            return;
+        }
+        let _ = self.state.tick(Instant::now());
+        // Always draw on timer tick: animations, state deadlines, field fades, and minute ticks
+        // all expect a frame (WidgetCanvas damage-tracks unchanged frames cheaply).
+        self.draw_all();
+    }
+
+    fn maybe_start_eager_session(&mut self) {
+        if !self.config.general.eager_session {
+            return;
+        }
+        let Some(username) = self.state.current_username().map(ToOwned::to_owned) else {
+            return;
+        };
+        let (cmd, env, sess_id) = match self.state.current_session() {
+            Some(s) => (s.cmd.clone(), s.env.clone(), Some(s.id.clone())),
+            None => (Vec::new(), Vec::new(), None),
+        };
+        self.last_eager_session_id = sess_id;
+        let _ = self.greetd.start_eager(username, cmd, env);
+    }
+
+    fn sync_eager_session_if_changed(&mut self) {
+        if !self.config.general.eager_session {
+            return;
+        }
+        let current_id = self.state.current_session().map(|s| s.id.clone());
+        if current_id != self.last_eager_session_id {
+            self.last_eager_session_id = current_id;
+            if let Some(s) = self.state.current_session() {
+                let _ = self.greetd.set_session(s.cmd.clone(), s.env.clone());
+            }
+        }
+    }
+
+    fn dispatch_ui_action(&mut self, action: UiAction) {
+        self.sync_eager_session_if_changed();
+        match action {
+            UiAction::None => {}
+            UiAction::Redraw => {
+                self.draw_all();
+            }
+            UiAction::SubmitPassword {
+                username,
+                secret,
+                session_cmd,
+                session_env,
+            } => {
+                if let Err(err) = self
+                    .greetd
+                    .submit(username, secret, session_cmd, session_env)
+                {
+                    tracing::error!("greetd worker channel closed: {err}");
+                    self.state.error_banner = Some("greetd worker is unavailable".to_owned());
+                }
+                self.draw_all();
+            }
+            UiAction::SubmitAnswer {
+                response,
+                secret,
+                session_cmd,
+                session_env,
+            } => {
+                let answer = if let Some(sec) = secret {
+                    Some(AuthResponse::Secret(sec))
+                } else {
+                    response.map(AuthResponse::Visible)
+                };
+                if let Some(ans) = answer {
+                    if let Err(err) = self.greetd.answer(ans, session_cmd, session_env) {
+                        tracing::error!("greetd worker channel closed: {err}");
+                        self.state.error_banner = Some("greetd worker is unavailable".to_owned());
+                    }
+                }
+                self.draw_all();
+            }
+            UiAction::CancelAuth => {
+                self.greetd.cancel();
+                self.draw_all();
+            }
+            UiAction::UserChanged { username } => {
+                self.greetd.cancel();
+                if self.config.general.eager_session {
+                    let (cmd, env, sess_id) = match self.state.current_session() {
+                        Some(s) => (s.cmd.clone(), s.env.clone(), Some(s.id.clone())),
+                        None => (Vec::new(), Vec::new(), None),
+                    };
+                    self.last_eager_session_id = sess_id;
+                    let _ = self.greetd.start_eager(username, cmd, env);
+                }
+                self.draw_all();
+            }
+            UiAction::RunPower(action) => {
+                self.spawn_power_action(action);
+                self.draw_all();
+            }
+        }
+    }
+
+    fn spawn_power_action(&mut self, action: PowerAction) {
+        let override_cmd = self
+            .config
+            .power
+            .overrides
+            .get(&power_kind_from_action(action))
+            .and_then(|o| o.command.clone());
+        let preview = self.preview;
+        let tx = self.power_tx.clone();
+        self.state.status_banner = Some(format!("Running {}...", action.label()));
+        if let Err(err) = thread::Builder::new()
+            .name("power-action".to_owned())
+            .spawn(move || {
+                let outcome = power::execute(
+                    action,
+                    override_cmd.as_deref(),
+                    preview,
+                    power::DEFAULT_TIMEOUT,
+                );
+                let _ = tx.send(PowerResult { action, outcome });
+            })
+        {
+            tracing::error!("failed to spawn power action thread: {err}");
+            self.state.error_banner =
+                Some(format!("{}: failed to spawn thread: {err}", action.label()));
+        }
+    }
+
+    fn on_power_result(&mut self, res: PowerResult) {
+        match res.outcome {
+            Ok(PowerOutcome::DryRun(msg)) => {
+                self.state.status_banner = Some(msg);
+                self.state.error_banner = None;
+            }
+            Ok(PowerOutcome::Ran) => {
+                self.state.status_banner = Some(format!("{} requested", res.action.label()));
+                self.state.error_banner = None;
+            }
+            Err(err) => {
+                tracing::error!("power action failed: {err}");
+                self.state.status_banner = None;
+                self.state.error_banner = Some(err);
+            }
+        }
+        self.draw_all();
+    }
+
+    fn drain_greetd_events(&mut self) {
+        let mut needs_redraw = false;
+        while let Ok(ev) = self.greetd.try_recv() {
+            let (redraw, exit) = process_greetd_event(
+                ev,
+                &mut self.state,
+                &self.config,
+                &self.state_dir,
+                self.preview,
+                Instant::now(),
+            );
+            needs_redraw |= redraw;
+            if let Some(code) = exit {
+                self.exit = Some(code);
+                return;
+            }
+        }
+        if needs_redraw {
+            self.draw_all();
+        }
+    }
+
+    fn poll_preview_config(&mut self) {
+        let Some(watcher) = &mut self.preview_watcher else {
+            return;
+        };
+        let now = file_stamps(&watcher.files);
+        if now == watcher.stamps {
+            return;
+        }
+        watcher.stamps = now;
+        let path = watcher.config_path.clone();
+        match Config::load(&path) {
+            Ok(parsed) => {
+                tracing::info!("preview: config reloaded from {}", path.display());
+                for w in &parsed.warnings {
+                    tracing::warn!("{w}");
+                }
+                watcher.stamps = file_stamps(&parsed.includes);
+                watcher.files = parsed.includes;
+
+                let discovered_users = users::discover(parsed.config.user.show_users);
+                let custom = custom_sessions_from_config(&parsed.config.session.custom_sessions);
+                let discovered_sessions =
+                    sessions::discover(&parsed.config.session.wayland_dirs, &custom);
+                let power_actions = resolve_power_actions(&parsed.config);
+                self.images = Images::load_all(&parsed.config.widgets);
+                self.fade.set_config(parsed.config.animations);
+                self.state = GreeterState::new(
+                    &parsed.config,
+                    &PersistedState::default(),
+                    discovered_users,
+                    discovered_sessions,
+                    power_actions,
+                    None,
+                );
+                self.config = parsed.config;
+                for i in 0..self.surfaces.len() {
+                    self.reconfigure(i);
+                }
+            }
+            Err(err) => {
+                let banner = err.banner();
+                tracing::warn!("preview: config reload failed: {banner}");
+                self.state.error_banner = Some(banner);
+                self.draw_all();
+            }
+        }
+    }
+
+    fn seat_input(&mut self, seat: &wl_seat::WlSeat) -> &mut SeatInput {
+        let index = match self.inputs.iter().position(|i| &i.seat == seat) {
+            Some(index) => index,
+            None => {
+                self.inputs.push(SeatInput {
+                    seat: seat.clone(),
+                    keyboard: None,
+                    pointer: None,
+                    cursor_shape: None,
+                    keys: KeyboardState::default(),
+                    repeat: Repeater::default(),
+                    pointer_surface: None,
+                    pointer_pos: (0.0, 0.0),
+                    pointer_enter_serial: None,
+                    last_cursor_kind: None,
+                });
+                self.inputs.len() - 1
+            }
+        };
+        &mut self.inputs[index]
+    }
+
+    fn input_of(&mut self, keyboard: &wl_keyboard::WlKeyboard) -> Option<&mut SeatInput> {
+        self.inputs
+            .iter_mut()
+            .find(|i| i.keyboard.as_ref() == Some(keyboard))
+    }
+
+    fn has_keyboard(&self, keyboard: &wl_keyboard::WlKeyboard) -> bool {
+        self.inputs
+            .iter()
+            .any(|i| i.keyboard.as_ref() == Some(keyboard))
+    }
+
+    fn touch_keyboard(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        speaks: bool,
+        update: impl FnOnce(&mut KeyboardState),
+    ) {
+        self.input_clock += 1;
+        let stamp = self.input_clock;
+        if let Some(input) = self.input_of(keyboard) {
+            if speaks {
+                input.keys.last_input = stamp;
+            }
+            update(&mut input.keys);
+            self.sync_keyboard_state();
+        }
+    }
+
+    fn sync_keyboard_state(&mut self) {
+        let shown = active_keyboard(
+            self.inputs
+                .iter()
+                .filter(|i| i.keyboard.is_some())
+                .map(|i| &i.keys),
+        );
+        let (layout_idx, layout_name, has_multi, caps, num) = match shown {
+            Some(k) => (
+                k.layout,
+                k.layout_names.get(k.layout as usize).cloned(),
+                k.layout_names.len() > 1,
+                k.modifiers.caps_lock,
+                k.modifiers.num_lock,
+            ),
+            None => (0, None, false, false, false),
+        };
+        let changed = self.state.caps_lock != caps
+            || self.state.num_lock != num
+            || self.state.layout_index != layout_idx
+            || self.state.layout_name != layout_name
+            || self.state.has_multiple_layouts != has_multi;
+        if changed {
+            self.state.caps_lock = caps;
+            self.state.num_lock = num;
+            self.state.layout_index = layout_idx;
+            self.state.layout_name = layout_name;
+            self.state.has_multiple_layouts = has_multi;
+            self.draw_all();
+        }
+    }
+
+    fn on_key_press(&mut self, keyboard: &wl_keyboard::WlKeyboard, event: KeyEvent) {
+        self.touch_keyboard(keyboard, true, |k| k.initial_modifiers_pending = false);
+        let handle = self.handle.clone();
+        if let Some(input) = self.input_of(keyboard) {
+            if repeats(event.keysym) {
+                let kbd = keyboard.clone();
+                let tick_event = event.clone();
+                input
+                    .repeat
+                    .start(&handle, event.raw_code, move |app: &mut App| {
+                        let alive = app
+                            .input_of(&kbd)
+                            .is_some_and(|i| i.keys.focus.as_ref().is_some_and(|s| s.is_alive()));
+                        if !alive {
+                            if let Some(input) = app.input_of(&kbd) {
+                                input.repeat.key = None;
+                            }
+                            return false;
+                        }
+                        app.on_key_repeat(&kbd, tick_event.clone());
+                        true
+                    });
+            } else {
+                input.repeat.stop(&handle);
+            }
+        }
+        self.handle_key(keyboard, event);
+    }
+
+    fn on_key_repeat(&mut self, keyboard: &wl_keyboard::WlKeyboard, event: KeyEvent) {
+        if repeats(event.keysym) && self.has_keyboard(keyboard) {
+            self.handle_key(keyboard, event);
+        }
+    }
+
+    fn handle_key(&mut self, keyboard: &wl_keyboard::WlKeyboard, event: KeyEvent) {
+        let mods = self
+            .inputs
+            .iter()
+            .find(|i| i.keyboard.as_ref() == Some(keyboard))
+            .map(|i| KeyModifiers {
+                ctrl: i.keys.ctrl,
+                alt: i.keys.modifiers.alt,
+                shift: i.keys.modifiers.shift,
+                logo: i.keys.modifiers.logo,
+            })
+            .unwrap_or_default();
+
+        let action = self
+            .state
+            .on_key(event.keysym, event.utf8.as_deref(), mods, Instant::now());
+        self.dispatch_ui_action(action);
+    }
+
+    fn update_pointer_cursor(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        surface: &wl_surface::WlSurface,
+        pos: (f64, f64),
+        force: bool,
+    ) {
+        let hide_cursor = self.config.general.hide_cursor;
+        let kind = self
+            .surfaces
+            .iter()
+            .find(|s| s.wl_surface() == surface)
+            .filter(|s| self.active_output.is_active(s.surface_id()))
+            .map(|s| s.layout.cursor_kind(Point::from(pos)))
+            .unwrap_or(CursorKind::Default);
+
+        let Some(input) = self
+            .inputs
+            .iter_mut()
+            .find(|i| i.pointer.as_ref() == Some(pointer))
+        else {
+            return;
+        };
+        let Some(serial) = input.pointer_enter_serial else {
+            return;
+        };
+        if hide_cursor {
+            if force {
+                pointer.set_cursor(serial, None, 0, 0);
+            }
+            return;
+        }
+        if !force && input.last_cursor_kind == Some(kind) {
+            return;
+        }
+        input.last_cursor_kind = Some(kind);
+        if let Some(dev) = &input.cursor_shape {
+            let shape = match kind {
+                CursorKind::Default => Shape::Default,
+                CursorKind::Pointer => Shape::Pointer,
+                CursorKind::Text => Shape::Text,
+            };
+            dev.set_shape(serial, shape);
+        }
+    }
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let id = layer.wl_surface().id().protocol_id();
+        tracing::info!("layer surface {id} closed by compositor");
+        self.remove_surface_by_id(id);
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let Some(index) = self
+            .surfaces
+            .iter()
+            .position(|s| s.wl_surface() == layer.wl_surface())
+        else {
+            return;
+        };
+        let (w, h) = configure.new_size;
+        let s = &mut self.surfaces[index];
+        if !s.scale_known {
+            if let Some(info) = s.output().and_then(|o| self.outputs.info(o)) {
+                s.canvas.scale = f64::from(info.scale_factor.max(1));
+            }
+        }
+        if w > 0 && h > 0 {
+            s.canvas.size = (w as i32, h as i32).into();
+        }
+        s.configured = true;
+        self.reconfigure(index);
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = Some(if self.preview {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        let Some(index) = self
+            .surfaces
+            .iter()
+            .position(|s| s.wl_surface() == window.wl_surface())
+        else {
+            return;
+        };
+        let current = self.surfaces[index].canvas.size;
+        let w = configure.new_size.0.map_or(current.w, |w| w.get() as i32);
+        let h = configure.new_size.1.map_or(current.h, |h| h.get() as i32);
+        self.surfaces[index].canvas.size = (w, h).into();
+        self.surfaces[index].configured = true;
+        self.reconfigure(index);
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        factor: i32,
+    ) {
+        let Some(index) = self.surfaces.iter().position(|s| s.wl_surface() == surface) else {
+            return;
+        };
+        if self.surfaces[index].fractional.is_some() {
+            return;
+        }
+        self.set_scale(surface, f64::from(factor.max(1)));
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if self.shell_mode == EffectiveShell::Layer {
+            self.add_layer_surface(qh, output);
+        }
+    }
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if let Some(id) = self
+            .surfaces
+            .iter()
+            .find(|s| s.output() == Some(&output))
+            .map(Surface::surface_id)
+        {
+            self.remove_surface_by_id(id);
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.seat_input(&seat);
+    }
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        tracing::debug!("seat capability added: {capability}");
+        match capability {
+            Capability::Keyboard if self.seat_input(&seat).keyboard.is_none() => {
+                match self.seats.get_keyboard(qh, &seat, None) {
+                    Ok(keyboard) => self.seat_input(&seat).keyboard = Some(keyboard),
+                    Err(err) => tracing::warn!("cannot get keyboard: {err}"),
+                }
+            }
+            Capability::Pointer if self.seat_input(&seat).pointer.is_none() => {
+                match self.seats.get_pointer(qh, &seat) {
+                    Ok(pointer) => {
+                        let shape_dev = self
+                            .cursor_shape_manager
+                            .as_ref()
+                            .map(|m| m.get_shape_device(&pointer, qh));
+                        let input = self.seat_input(&seat);
+                        input.pointer = Some(pointer);
+                        input.cursor_shape = shape_dev;
+                    }
+                    Err(err) => tracing::warn!("cannot get pointer: {err}"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        tracing::debug!("seat capability removed: {capability}");
+        let Some(input) = self.inputs.iter_mut().find(|i| i.seat == seat) else {
+            return;
+        };
+        match capability {
+            Capability::Keyboard => {
+                input.release_keyboard(&self.handle);
+                self.sync_keyboard_state();
+            }
+            Capability::Pointer => input.release_pointer(),
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if let Some(index) = self.inputs.iter().position(|i| i.seat == seat) {
+            let mut input = self.inputs.remove(index);
+            input.release_keyboard(&self.handle);
+            input.release_pointer();
+            self.sync_keyboard_state();
+        }
+    }
+}
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        if let Some(input) = self.input_of(keyboard) {
+            input.keys.focus = Some(surface.clone());
+            input.keys.initial_modifiers_pending = true;
+        }
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        let handle = self.handle.clone();
+        if let Some(input) = self.input_of(keyboard) {
+            input.keys.focus = None;
+            input.keys.initial_modifiers_pending = false;
+            input.repeat.stop(&handle);
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key_press(keyboard, event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key_repeat(keyboard, event);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        let handle = self.handle.clone();
+        if let Some(input) = self.input_of(keyboard) {
+            input.repeat.release(&handle, event.raw_code);
+        }
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        if let Some(input) = self.input_of(keyboard) {
+            input.repeat.set_info(info);
+        }
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        raw: RawModifiers,
+        layout: u32,
+    ) {
+        let speaks = self
+            .input_of(keyboard)
+            .is_some_and(|i| !i.keys.initial_modifiers_pending);
+        self.touch_keyboard(keyboard, speaks, |k| {
+            k.initial_modifiers_pending = false;
+            k.modifiers = modifiers;
+            k.ctrl = ctrl_active(modifiers, raw);
+            k.layout = layout;
+        });
+    }
+
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        keyboard: &wl_keyboard::WlKeyboard,
+        keymap: Keymap<'_>,
+    ) {
+        let names = layout_names(&keymap.as_string());
+        tracing::debug!("keymap layouts: {names:?}");
+        self.touch_keyboard(keyboard, false, |k| k.layout_names = names);
+    }
+}
+
+fn layout_names(keymap: &str) -> Vec<String> {
+    use xkbcommon::xkb;
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let Some(keymap) = xkb::Keymap::new_from_string(
+        &ctx,
+        keymap.to_owned(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    ) else {
+        return Vec::new();
+    };
+    (0..keymap.num_layouts())
+        .map(|i| keymap.layout_get_name(i).to_owned())
+        .collect()
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            match event.kind {
+                PointerEventKind::Enter { serial } => {
+                    let id = event.surface.id().protocol_id();
+                    // Explicitly ignore enter for active-output switching so bumping the mouse
+                    // mid-password does not teleport keyboard focus.
+                    let _ = self.active_output.on_pointer_enter(id);
+                    if let Some(input) = self
+                        .inputs
+                        .iter_mut()
+                        .find(|i| i.pointer.as_ref() == Some(pointer))
+                    {
+                        input.pointer_surface = Some(event.surface.clone());
+                        input.pointer_pos = event.position;
+                        input.pointer_enter_serial = Some(serial);
+                        input.last_cursor_kind = None;
+                    }
+                    self.update_pointer_cursor(pointer, &event.surface, event.position, true);
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(input) = self
+                        .inputs
+                        .iter_mut()
+                        .find(|i| i.pointer.as_ref() == Some(pointer))
+                    {
+                        input.pointer_surface = None;
+                        input.pointer_enter_serial = None;
+                        input.last_cursor_kind = None;
+                    }
+                }
+                PointerEventKind::Motion { .. } => {
+                    if let Some(input) = self
+                        .inputs
+                        .iter_mut()
+                        .find(|i| i.pointer.as_ref() == Some(pointer))
+                    {
+                        input.pointer_pos = event.position;
+                    }
+                    self.update_pointer_cursor(pointer, &event.surface, event.position, false);
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    let id = event.surface.id().protocol_id();
+                    if let Some(change) = self.active_output.on_pointer_click(id) {
+                        // Clicked on an inactive monitor: migrate keyboard focus & UI here.
+                        self.apply_active_change(Some(change));
+                        self.update_pointer_cursor(pointer, &event.surface, event.position, false);
+                        continue;
+                    }
+                    let layout = self
+                        .surfaces
+                        .iter()
+                        .find(|s| s.surface_id() == id)
+                        .filter(|s| self.active_output.is_active(s.surface_id()))
+                        .map(|s| s.layout.clone());
+                    if let Some(layout) = layout {
+                        let action = self.state.on_pointer_click(
+                            &layout,
+                            Point::from(event.position),
+                            Instant::now(),
+                        );
+                        self.dispatch_ui_action(action);
+                        self.update_pointer_cursor(pointer, &event.surface, event.position, false);
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        f64::from(vertical.discrete)
+                    } else {
+                        vertical.absolute
+                    };
+                    if delta == 0.0 {
+                        continue;
+                    }
+                    let id = event.surface.id().protocol_id();
+                    let layout = self
+                        .surfaces
+                        .iter()
+                        .find(|s| s.surface_id() == id)
+                        .filter(|s| self.active_output.is_active(s.surface_id()))
+                        .map(|s| s.layout.clone());
+                    if let Some(layout) = layout {
+                        let action = self.state.on_pointer_scroll(
+                            &layout,
+                            Point::from(event.position),
+                            delta,
+                        );
+                        self.dispatch_ui_action(action);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(App);
+delegate_dispatch2!(App);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::users::UserEntry;
+
+    #[test]
+    fn shell_auto_selection_and_overrides() {
+        // Default auto-selects layer-shell when advertised, else fullscreen xdg-shell.
+        assert_eq!(
+            select_shell(None, false, true).unwrap(),
+            EffectiveShell::Layer
+        );
+        assert_eq!(
+            select_shell(None, false, false).unwrap(),
+            EffectiveShell::Xdg { fullscreen: true }
+        );
+
+        // Explicit --shell xdg forces fullscreen xdg-shell even when layer-shell exists.
+        assert_eq!(
+            select_shell(Some(ShellRole::Xdg), false, true).unwrap(),
+            EffectiveShell::Xdg { fullscreen: true }
+        );
+
+        // Explicit --shell layer succeeds with layer-shell, errors without it.
+        assert_eq!(
+            select_shell(Some(ShellRole::Layer), false, true).unwrap(),
+            EffectiveShell::Layer
+        );
+        assert!(select_shell(Some(ShellRole::Layer), false, false).is_err());
+
+        // --preview always uses non-fullscreen xdg-shell window.
+        assert_eq!(
+            select_shell(None, true, true).unwrap(),
+            EffectiveShell::Xdg { fullscreen: false }
+        );
+        assert_eq!(
+            select_shell(Some(ShellRole::Layer), true, false).unwrap(),
+            EffectiveShell::Xdg { fullscreen: false }
+        );
+    }
+
+    fn make_test_state() -> (Config, GreeterState) {
+        let config = Config::default();
+        let users = vec![UserEntry {
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            uid: 1000,
+            home: PathBuf::from("/home/alice"),
+            shell: PathBuf::from("/bin/bash"),
+        }];
+        let sessions = vec![Session {
+            id: "swayward.desktop".into(),
+            name: "Swayward".into(),
+            cmd: vec!["/usr/bin/swayward".into(), "--secret-flag".into()],
+            env: vec!["XDG_SESSION_TYPE=wayland".into()],
+            desktop_names: vec!["swayward".into()],
+        }];
+        let state = GreeterState::new(
+            &config,
+            &PersistedState::default(),
+            users,
+            sessions,
+            vec![],
+            None,
+        );
+        (config, state)
+    }
+
+    #[test]
+    fn auth_succeeded_persists_state_kdl_and_session_started_exits_cleanly() {
+        let dir = std::env::temp_dir().join(format!("swg-app-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (config, mut state) = make_test_state();
+        let now = Instant::now();
+
+        // AuthSucceeded persists last-user and last-session id (NOT raw Exec) to state.kdl.
+        let (redraw, exit) = process_greetd_event(
+            GreetdEvent::AuthSucceeded {
+                username: "alice".into(),
+            },
+            &mut state,
+            &config,
+            &dir,
+            false,
+            now,
+        );
+        assert!(redraw);
+        assert!(exit.is_none());
+
+        let loaded = state_file::load(&dir);
+        assert_eq!(loaded.last_user.as_deref(), Some("alice"));
+        assert_eq!(loaded.last_session.as_deref(), Some("swayward.desktop"));
+        let raw = std::fs::read_to_string(dir.join(state_file::FILE_NAME)).unwrap();
+        assert!(!raw.contains("/usr/bin/swayward"));
+        assert!(!raw.contains("--secret-flag"));
+
+        // SessionStarted requests immediate clean ExitCode::SUCCESS.
+        let (_redraw, exit) = process_greetd_event(
+            GreetdEvent::SessionStarted,
+            &mut state,
+            &config,
+            &dir,
+            false,
+            now,
+        );
+        assert_eq!(exit, Some(ExitCode::SUCCESS));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_succeeded_in_preview_does_not_write_state_kdl() {
+        let dir = std::env::temp_dir().join(format!("swg-app-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (config, mut state) = make_test_state();
+        let (_redraw, exit) = process_greetd_event(
+            GreetdEvent::AuthSucceeded {
+                username: "alice".into(),
+            },
+            &mut state,
+            &config,
+            &dir,
+            true,
+            Instant::now(),
+        );
+        assert!(exit.is_none());
+        assert!(!dir.join(state_file::FILE_NAME).exists());
+    }
+}

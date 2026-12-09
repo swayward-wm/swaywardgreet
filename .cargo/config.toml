@@ -1,11 +1,11 @@
 # Local dev override: swaywardlock's swayward-ui commit is not on GitHub yet, so resolve that
 # exact git source from the local checkout. Cargo.lock keeps the GitHub URL. Remove this file
 # once swaywardlock is pushed.
-[source."git+https://github.com/swayward-wm/swaywardlock.git?rev=6c347654e53630a16e355e6ecaf02f9a42bbe4b0"]
+[source."git+https://github.com/swayward-wm/swaywardlock.git?rev=19f3966f282a17612ea56d899f75253112d15a3d"]
 git = "https://github.com/swayward-wm/swaywardlock.git"
-rev = "6c347654e53630a16e355e6ecaf02f9a42bbe4b0"
+rev = "19f3966f282a17612ea56d899f75253112d15a3d"
 replace-with = "swaywardlock-local"
 
 [source.swaywardlock-local]
 git = "file:///home/martintrojer/hacking/swayward-wm/swaywardlock"
-rev = "6c347654e53630a16e355e6ecaf02f9a42bbe4b0"
+rev = "19f3966f282a17612ea56d899f75253112d15a3d"
