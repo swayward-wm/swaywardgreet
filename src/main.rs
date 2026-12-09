@@ -1,15 +1,15 @@
 mod app;
 mod cli;
-pub mod config;
-pub mod fsutil;
-pub mod greetd;
-pub mod power;
+mod config;
+mod fsutil;
+mod greetd;
+mod power;
 mod scale;
-pub mod sessions;
-pub mod state_file;
+mod sessions;
+mod state_file;
 mod surface;
-pub mod ui;
-pub mod users;
+mod ui;
+mod users;
 
 use std::io;
 use std::process::ExitCode;

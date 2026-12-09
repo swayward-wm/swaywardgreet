@@ -17,7 +17,7 @@ pub struct Principal {
 }
 
 impl Principal {
-    /// The `greeter` user from NSS; `None` if it does not exist.
+    /// Look up `name` from NSS; `None` if it does not exist.
     pub fn lookup(name: &str) -> Option<Self> {
         let cname = CString::new(name).ok()?;
         // SAFETY: single-threaded CLI use; the result is copied out immediately.
@@ -76,13 +76,8 @@ impl Principal {
 }
 
 /// Why `principal` cannot read `path`, or `None` if it can (classic mode bits; ACLs are not
-/// consulted).
-pub fn unreadable_reason(path: &Path, principal: &Principal) -> Option<String> {
-    unreadable_reason_below(path, principal, None)
-}
-
-/// Like [`unreadable_reason`], but directories at or above `root` are not checked (tests run in a
-/// scratch directory whose own ancestors we do not control).
+/// consulted). Directories at or above `root` are not checked (tests run in a scratch directory
+/// whose own ancestors we do not control).
 pub(super) fn unreadable_reason_below(
     path: &Path,
     principal: &Principal,
@@ -177,6 +172,7 @@ pub struct Outcome {
     pub files: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 impl Outcome {
     pub fn is_ok(&self) -> bool {
         self.error.is_none()

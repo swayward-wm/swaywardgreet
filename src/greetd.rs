@@ -5,7 +5,9 @@ use std::io::Write as _;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
+#[cfg(test)]
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -89,6 +91,16 @@ pub enum GreetdCommand {
     /// `pending_secret` so fingerprint/smartcard/prompt-first PAM stacks begin right away.
     StartEager {
         username: String,
+        session_cmd: Vec<String>,
+        session_env: Vec<String>,
+    },
+    /// Eager-mode pre-submit: if an eager session for `username` is already waiting on a `Secret`
+    /// prompt, answers that prompt directly instead of tearing down and re-creating the session;
+    /// if the prompt was `Visible`, drops the secret without leaking it; if idle, falls back to a
+    /// fresh `CreateSession` with `secret` as `pending_secret`.
+    PrefillSecret {
+        username: String,
+        secret: SecretBuf,
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     },
@@ -197,7 +209,6 @@ impl SharedControl {
 }
 
 /// Handle to the `greetd` IPC worker thread (or `--preview` mock worker).
-#[allow(dead_code)]
 pub struct GreetdClient {
     cmd_tx: Sender<EnvelopedCommand>,
     event_rx: Receiver<GreetdEvent>,
@@ -205,7 +216,6 @@ pub struct GreetdClient {
     worker: Option<JoinHandle<()>>,
 }
 
-#[allow(dead_code)]
 impl GreetdClient {
     /// Connect to the socket path in `$GREETD_SOCK`.
     pub fn connect_env(wake: Option<WakeCallback>) -> Result<Self> {
@@ -319,6 +329,23 @@ impl GreetdClient {
         })
     }
 
+    /// Eager-mode pre-submit helper: answers an already-open eager `Secret` prompt without
+    /// cancelling the session, or starts a fresh session if the worker is idle.
+    pub fn prefill_secret(
+        &self,
+        username: String,
+        secret: SecretBuf,
+        session_cmd: Vec<String>,
+        session_env: Vec<String>,
+    ) -> Result<(), SendError<GreetdCommand>> {
+        self.send(GreetdCommand::PrefillSecret {
+            username,
+            secret,
+            session_cmd,
+            session_env,
+        })
+    }
+
     /// Answer an interactive prompt helper.
     pub fn answer(
         &self,
@@ -373,14 +400,22 @@ impl GreetdClient {
         self.event_rx.try_recv()
     }
 
-    /// Blocking receive with timeout (primarily for tests).
+    /// Blocking receive with timeout (tests only).
+    #[cfg(test)]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<GreetdEvent, RecvTimeoutError> {
         self.event_rx.recv_timeout(timeout)
     }
 
-    /// Access the underlying event receiver.
-    pub fn events(&self) -> &Receiver<GreetdEvent> {
-        &self.event_rx
+    /// Wait until the worker marks an operation as `in_flight` (tests only).
+    #[cfg(test)]
+    fn wait_in_flight(&self, timeout: Duration) -> bool {
+        let guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .control
+            .cv
+            .wait_timeout_while(guard, timeout, |s| !s.in_flight && !s.shutdown)
+            .unwrap_or_else(|e| e.into_inner());
+        guard.in_flight
     }
 }
 
@@ -444,6 +479,9 @@ struct SessionContext {
     username: String,
     session_cmd: Vec<String>,
     session_env: Vec<String>,
+    /// Whether the prompt currently awaiting a reply is a `Secret` prompt (as opposed to
+    /// `Visible`).
+    prompt_secret: bool,
 }
 
 enum WorkerState {
@@ -467,7 +505,8 @@ fn clear_secret(slot: &mut Option<SecretBuf>) {
 
 fn zeroize_command(cmd: GreetdCommand) {
     match cmd {
-        GreetdCommand::Submit { mut secret, .. } => secret.clear(),
+        GreetdCommand::Submit { mut secret, .. }
+        | GreetdCommand::PrefillSecret { mut secret, .. } => secret.clear(),
         GreetdCommand::Answer {
             response: AuthResponse::Secret(mut secret),
             ..
@@ -485,6 +524,9 @@ struct IpcWorker {
     control: Arc<SharedControl>,
     stream: Option<Arc<UnixStream>>,
     state: WorkerState,
+    /// Highest cancel generation already turned into a single `Cancelled` event; a queued
+    /// `Cancel` command with `gen <= handled_cancel_gen` was already reported in-flight or
+    /// between PAM steps and is skipped.
     handled_cancel_gen: u64,
     stopped: bool,
 }
@@ -587,6 +629,7 @@ impl IpcWorker {
                         username,
                         session_cmd,
                         session_env,
+                        prompt_secret: false,
                     };
                     self.start_session_flow(gen, ctx, Some(secret));
                 }
@@ -608,8 +651,64 @@ impl IpcWorker {
                         username,
                         session_cmd,
                         session_env,
+                        prompt_secret: false,
                     };
                     self.start_session_flow(gen, ctx, None);
+                }
+                GreetdCommand::PrefillSecret {
+                    username,
+                    mut secret,
+                    session_cmd,
+                    session_env,
+                } => {
+                    let prev = std::mem::replace(&mut self.state, WorkerState::Idle);
+                    match prev {
+                        WorkerState::WaitingForPrompt(mut ctx) if ctx.username == username => {
+                            ctx.session_cmd = session_cmd;
+                            ctx.session_env = session_env;
+                            if ctx.prompt_secret {
+                                self.handle_answer(gen, ctx, AuthResponse::Secret(secret));
+                            } else {
+                                // Never leak a pre-submitted secret into a Visible prompt; keep
+                                // waiting for the user's explicit visible answer.
+                                secret.clear();
+                                self.state = WorkerState::WaitingForPrompt(ctx);
+                            }
+                        }
+                        WorkerState::WaitingForPrompt(other_ctx) => {
+                            self.state = WorkerState::WaitingForPrompt(other_ctx);
+                            if !self.cancel_between_requests(gen, false) {
+                                secret.clear();
+                                break;
+                            }
+                            if let Some(cgen) = self.cancel_since(gen) {
+                                secret.clear();
+                                self.handle_cancel(cgen);
+                                continue;
+                            }
+                            let ctx = SessionContext {
+                                username,
+                                session_cmd,
+                                session_env,
+                                prompt_secret: false,
+                            };
+                            self.start_session_flow(gen, ctx, Some(secret));
+                        }
+                        WorkerState::Idle => {
+                            if let Some(cgen) = self.cancel_since(gen) {
+                                secret.clear();
+                                self.handle_cancel(cgen);
+                                continue;
+                            }
+                            let ctx = SessionContext {
+                                username,
+                                session_cmd,
+                                session_env,
+                                prompt_secret: false,
+                            };
+                            self.start_session_flow(gen, ctx, Some(secret));
+                        }
+                    }
                 }
                 GreetdCommand::Answer {
                     response,
@@ -733,6 +832,8 @@ impl IpcWorker {
                             RoundTrip::Fatal => return,
                         }
                     } else {
+                        let mut ctx = ctx;
+                        ctx.prompt_secret = true;
                         self.state = WorkerState::WaitingForPrompt(ctx);
                         self.emit(GreetdEvent::Prompt {
                             secret: true,
@@ -747,6 +848,8 @@ impl IpcWorker {
                 } => {
                     // Never leak a pre-typed password into a visible prompt.
                     clear_secret(pending_secret);
+                    let mut ctx = ctx;
+                    ctx.prompt_secret = false;
                     self.state = WorkerState::WaitingForPrompt(ctx);
                     self.emit(GreetdEvent::Prompt {
                         secret: false,
@@ -824,10 +927,14 @@ impl IpcWorker {
                             self.emit(GreetdEvent::SessionStarted);
                         }
                         RoundTrip::Response(Response::Error { description, .. }) => {
+                            // Keep the stream: greetd cleanly resets session state on a normal
+                            // StartSession error so the next login attempt can reuse it.
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::Error(description));
                         }
                         RoundTrip::Response(Response::AuthMessage { .. }) => {
+                            // Protocol violation: greetd keeps per-connection session state, so
+                            // dropping the stream forces a fresh connection to reset it.
                             self.stream = None;
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::Error(
@@ -844,6 +951,8 @@ impl IpcWorker {
                     error_type: ErrorType::AuthError,
                     description,
                 } => {
+                    // Keep the stream: greetd guarantees the connection is clean after AuthError,
+                    // allowing immediate retry without reconnecting.
                     clear_secret(pending_secret);
                     self.state = WorkerState::Idle;
                     self.emit(GreetdEvent::AuthFailed(description));
@@ -853,6 +962,8 @@ impl IpcWorker {
                     error_type: ErrorType::Error,
                     description,
                 } => {
+                    // Generic Error can leave greetd's per-connection session half-configured;
+                    // dropping the stream forces a fresh connection on the next request.
                     clear_secret(pending_secret);
                     self.state = WorkerState::Idle;
                     self.stream = None;
@@ -883,6 +994,8 @@ impl IpcWorker {
                 true
             }
             RoundTrip::Response(Response::AuthMessage { .. }) => {
+                // Protocol violation on CancelSession: drop the stream and reconnect to reset
+                // greetd's per-connection state.
                 self.stream = None;
                 let ok = self.reconnect();
                 if ok && emit_event {
@@ -1132,6 +1245,9 @@ impl MockWorker {
                 GreetdCommand::Shutdown | GreetdCommand::Cancel => unreachable!(),
                 GreetdCommand::Submit {
                     username, secret, ..
+                }
+                | GreetdCommand::PrefillSecret {
+                    username, secret, ..
                 } => {
                     self.eager_user = None;
                     self.verify(gen, username, secret);
@@ -1180,6 +1296,8 @@ impl MockWorker {
                 return;
             }
             guard.in_flight = true;
+            // Wake any test waiting via `wait_in_flight`.
+            self.control.cv.notify_all();
             let (mut guard, _) = self
                 .control
                 .cv
@@ -1224,11 +1342,30 @@ mod tests {
     use std::io::Cursor;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Barrier;
 
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn accept_timeout(listener: &UnixListener, timeout: Duration) -> Option<UnixStream> {
+        listener.set_nonblocking(true).ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    let _ = stream.set_write_timeout(Some(timeout));
+                    return Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 
     fn temp_sock_path(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -1266,12 +1403,15 @@ mod tests {
 
     #[test]
     fn secret_frame_serialization_matches_greetd_ipc_wire_format() {
+        // Worst-case 1024-byte secret where every byte expands 6x (`\u0001` -> 6144 bytes).
+        let worst_case_1024 = "\x01".repeat(1024);
         let samples = [
             "",
             "hunter2",
             r#"p@ss"with\quotes\and/slashes"#,
             "line1\nline2\r\ttab\x08\x0c\x01\x1f",
             "unicode-é-日本語-🦀",
+            worst_case_1024.as_str(),
         ];
 
         for sample in samples {
@@ -1280,7 +1420,8 @@ mod tests {
             assert_eq!(
                 custom_frame.capacity(),
                 SECRET_FRAME_CAPACITY,
-                "secret frame must never reallocate"
+                "secret frame must never reallocate (len={})",
+                sample.len()
             );
 
             // Compare byte-for-byte against greetd_ipc::Request::write_to.
@@ -1366,6 +1507,8 @@ mod tests {
             client.recv_timeout(TIMEOUT).unwrap(),
             GreetdEvent::SessionStarted
         );
+        // emit() sends on the channel before calling wake(), so recv_timeout can return before
+        // the second wake callback increments the counter.
         let deadline = std::time::Instant::now() + TIMEOUT;
         while wake_count.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -1879,31 +2022,37 @@ mod tests {
     #[test]
     fn in_flight_cancel_shuts_down_socket_and_reconnects() {
         let sock = temp_sock_path("cancel-in-flight");
-        let stalled_barrier = Arc::new(Barrier::new(2));
-        let server_barrier = Arc::clone(&stalled_barrier);
+        let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
 
         let server = spawn_mock_server(&sock, move |listener| {
-            // Connection 1: accept, read CreateSession, then stall without replying!
-            let (mut stalled_stream, _) = listener.accept().unwrap();
-            match Request::read_from(&mut stalled_stream).unwrap() {
-                Request::CreateSession { username } => assert_eq!(username, "heidi"),
+            // Connection 1: accept, read CreateSession, then stall without replying.
+            let Some(mut stalled_stream) = accept_timeout(&listener, TIMEOUT) else {
+                return;
+            };
+            match Request::read_from(&mut stalled_stream) {
+                Ok(Request::CreateSession { username }) => assert_eq!(username, "heidi"),
                 other => panic!("unexpected: {other:?}"),
             }
             // Signal test that worker is now blocked inside Response::read_from.
-            server_barrier.wait();
+            let _ = stalled_tx.send(());
 
             // Connection 2: worker reconnects after shutdown(Both) and succeeds.
-            let (mut fresh_stream, _) = listener.accept().unwrap();
-            match Request::read_from(&mut fresh_stream).unwrap() {
-                Request::CreateSession { username } => assert_eq!(username, "ivan"),
+            let Some(mut fresh_stream) = accept_timeout(&listener, TIMEOUT) else {
+                let _ = release_rx.recv_timeout(TIMEOUT);
+                return;
+            };
+            match Request::read_from(&mut fresh_stream) {
+                Ok(Request::CreateSession { username }) => assert_eq!(username, "ivan"),
                 other => panic!("unexpected: {other:?}"),
             }
             Response::Success.write_to(&mut fresh_stream).unwrap();
-            match Request::read_from(&mut fresh_stream).unwrap() {
-                Request::StartSession { .. } => {}
+            match Request::read_from(&mut fresh_stream) {
+                Ok(Request::StartSession { .. }) => {}
                 other => panic!("unexpected: {other:?}"),
             }
             Response::Success.write_to(&mut fresh_stream).unwrap();
+            let _ = release_rx.recv_timeout(TIMEOUT);
             drop(stalled_stream);
         });
 
@@ -1917,8 +2066,10 @@ mod tests {
             )
             .unwrap();
 
-        // Wait until the server has read CreateSession and is stalling.
-        stalled_barrier.wait();
+        // Bounded wait until the server has read CreateSession and is stalling.
+        stalled_rx
+            .recv_timeout(TIMEOUT)
+            .expect("mock server did not receive CreateSession before timeout");
         client.cancel();
 
         assert_eq!(
@@ -1941,6 +2092,7 @@ mod tests {
             GreetdEvent::SessionStarted
         );
 
+        let _ = release_tx.send(());
         drop(client);
         server.join().unwrap();
         let _ = fs::remove_dir_all(sock.parent().unwrap());
@@ -1948,52 +2100,32 @@ mod tests {
 
     #[test]
     fn back_to_back_submit_and_cancel_never_starts_session_and_emits_single_cancelled() {
-        let sock = temp_sock_path("submit-cancel-race");
+        // Part 1: In-flight cancellation synchronized with channel barriers (no timing sleeps).
+        // Even if the server replies Response::Success right as cancel() fires, StartSession must
+        // never be sent and exactly one Cancelled event is emitted.
+        let sock = temp_sock_path("submit-cancel-inflight");
         let start_session_seen = Arc::new(AtomicBool::new(false));
         let server_flag = Arc::clone(&start_session_seen);
-        let done = Arc::new(AtomicBool::new(false));
-        let server_done = Arc::clone(&done);
+        let (create_seen_tx, create_seen_rx) = mpsc::channel::<()>();
+        let (release_reply_tx, release_reply_rx) = mpsc::channel::<()>();
 
         let server = spawn_mock_server(&sock, move |listener| {
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            while !server_done.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                        while !server_done.load(Ordering::SeqCst) {
-                            match Request::read_from(&mut stream) {
-                                Ok(Request::CreateSession { .. }) => {
-                                    // Slow reply to widen any TOCTOU window if cancel wasn't
-                                    // sticky.
-                                    thread::sleep(Duration::from_millis(30));
-                                    let _ = Response::Success.write_to(&mut stream);
-                                }
-                                Ok(Request::StartSession { .. }) => {
-                                    server_flag.store(true, Ordering::SeqCst);
-                                    let _ = Response::Success.write_to(&mut stream);
-                                }
-                                Ok(Request::CancelSession)
-                                | Ok(Request::PostAuthMessageResponse { .. }) => {
-                                    let _ = Response::Success.write_to(&mut stream);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+            let Some(mut stream) = accept_timeout(&listener, TIMEOUT) else {
+                return;
+            };
+            if let Ok(Request::CreateSession { .. }) = Request::read_from(&mut stream) {
+                let _ = create_seen_tx.send(());
+                let _ = release_reply_rx.recv_timeout(TIMEOUT);
+                let _ = Response::Success.write_to(&mut stream);
+                if let Ok(Request::StartSession { .. }) = Request::read_from(&mut stream) {
+                    server_flag.store(true, Ordering::SeqCst);
                 }
             }
+            // Accept the post-cancel reconnect cleanly so worker stays idle until drop.
+            let _ = accept_timeout(&listener, TIMEOUT);
         });
 
         let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
-        // Submit and immediately cancel back-to-back before the worker can finish (or even
-        // start) the round trip.
         client
             .submit(
                 "racer".into(),
@@ -2002,23 +2134,177 @@ mod tests {
                 vec![],
             )
             .unwrap();
+        create_seen_rx
+            .recv_timeout(TIMEOUT)
+            .expect("server did not receive CreateSession");
         client.cancel();
+        let _ = release_reply_tx.send(());
 
         assert_eq!(
             client.recv_timeout(TIMEOUT).unwrap(),
             GreetdEvent::Cancelled
         );
-        // Must NOT emit a second Cancelled, AuthSucceeded, or SessionStarted!
         assert_eq!(
             client.recv_timeout(Duration::from_millis(100)),
             Err(RecvTimeoutError::Timeout)
         );
         assert!(
             !start_session_seen.load(Ordering::SeqCst),
-            "StartSession must never be sent after cancel()"
+            "StartSession must never be sent after in-flight cancel()"
         );
 
-        done.store(true, Ordering::SeqCst);
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        // Part 2: Queued cancellation. While the worker is blocked in a first request, enqueue
+        // a second Submit followed immediately by cancel(). The queued Submit must be dropped
+        // before ever reaching the server, and only a single Cancelled event is emitted.
+        let sock2 = temp_sock_path("submit-cancel-queued");
+        let queued_user_seen = Arc::new(AtomicBool::new(false));
+        let queued_flag = Arc::clone(&queued_user_seen);
+        let (first_seen_tx, first_seen_rx) = mpsc::channel::<()>();
+
+        let server2 = spawn_mock_server(&sock2, move |listener| {
+            let Some(mut s1) = accept_timeout(&listener, TIMEOUT) else {
+                return;
+            };
+            if let Ok(Request::CreateSession { username }) = Request::read_from(&mut s1) {
+                assert_eq!(username, "blocker");
+                let _ = first_seen_tx.send(());
+                // Hold s1 open until worker shuts it down on cancel().
+                let _ = Request::read_from(&mut s1);
+            }
+            // On the reconnected stream, verify the superseded queued Submit never arrives.
+            if let Some(mut s2) = accept_timeout(&listener, TIMEOUT) {
+                let _ = s2.set_read_timeout(Some(Duration::from_millis(150)));
+                if let Ok(Request::CreateSession { username }) = Request::read_from(&mut s2) {
+                    if username == "queued-user" {
+                        queued_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let client2 = GreetdClient::connect_with_policy(sock2.clone(), fast_policy(3), None);
+        client2
+            .start_eager("blocker".into(), vec!["swayward".into()], vec![])
+            .unwrap();
+        first_seen_rx
+            .recv_timeout(TIMEOUT)
+            .expect("server did not receive blocker CreateSession");
+
+        // Enqueue a Submit behind the blocked worker, then immediately cancel both.
+        client2
+            .submit(
+                "queued-user".into(),
+                secret("pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        client2.cancel();
+
+        assert_eq!(
+            client2.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Cancelled
+        );
+        assert_eq!(
+            client2.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(
+            !queued_user_seen.load(Ordering::SeqCst),
+            "superseded queued Submit must never reach greetd"
+        );
+
+        drop(client2);
+        server2.join().unwrap();
+        let _ = fs::remove_dir_all(sock2.parent().unwrap());
+    }
+
+    #[test]
+    fn eager_presubmit_reuses_session_without_second_create_session() {
+        let sock = temp_sock_path("eager-presubmit");
+        let (create_seen_tx, create_seen_rx) = mpsc::channel::<()>();
+        let (release_prompt_tx, release_prompt_rx) = mpsc::channel::<()>();
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let create_count_srv = Arc::clone(&create_count);
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            let mut stream = accept_timeout(&listener, TIMEOUT).expect("accept");
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => {
+                    assert_eq!(username, "alice");
+                    create_count_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+            let _ = create_seen_tx.send(());
+            // Hold CreateSession (simulating pam_fprintd waiting for a finger) until the test
+            // queues PrefillSecret.
+            release_prompt_rx.recv_timeout(TIMEOUT).unwrap();
+            Response::AuthMessage {
+                auth_message_type: AuthMessageType::Secret,
+                auth_message: "Password: ".into(),
+            }
+            .write_to(&mut stream)
+            .unwrap();
+
+            // Must receive PostAuthMessageResponse on the SAME session (no CancelSession, no 2nd
+            // CreateSession).
+            match Request::read_from(&mut stream).unwrap() {
+                Request::PostAuthMessageResponse { response } => {
+                    assert_eq!(response.as_deref(), Some("early-pw"));
+                }
+                other => panic!("expected direct answer on eager session, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+
+            match Request::read_from(&mut stream).unwrap() {
+                Request::StartSession { cmd, .. } => assert_eq!(cmd, vec!["swayward"]),
+                other => panic!("expected StartSession, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .start_eager("alice".into(), vec!["swayward".into()], vec![])
+            .unwrap();
+        create_seen_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // User submits password BEFORE the first Prompt arrives.
+        client
+            .prefill_secret(
+                "alice".into(),
+                secret("early-pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        let _ = release_prompt_tx.send(());
+
+        // Prompt arrives, immediately followed by AuthSucceeded + SessionStarted.
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "Password: ".into(),
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "alice".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+        assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
         drop(client);
         server.join().unwrap();
         let _ = fs::remove_dir_all(sock.parent().unwrap());
@@ -2289,8 +2575,11 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        // Give the mock worker a moment to enter its 5s delay, then cancel.
-        thread::sleep(Duration::from_millis(20));
+        // Synchronize on MockWorker entering verify() instead of sleeping.
+        assert!(
+            client.wait_in_flight(TIMEOUT),
+            "mock worker did not enter verify()"
+        );
         client.cancel();
         assert_eq!(
             client.recv_timeout(Duration::from_millis(500)).unwrap(),

@@ -25,6 +25,10 @@ pub const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Label shown on the user pill when manual entry is selected with no username yet.
 pub const OTHER_USER_LABEL: &str = "Other...";
 
+/// Maximum byte length for plaintext input (manual username or visible PAM prompt); passwords are
+/// bounded separately by `SecretBuf`'s 1024-byte capacity.
+const MAX_VISIBLE_INPUT_BYTES: usize = 256;
+
 /// Currently focused interactive control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -182,8 +186,13 @@ pub struct GreeterState {
     pub prompt: Option<String>,
     pub status_banner: Option<String>,
     pub error_banner: Option<String>,
+    /// Persistent startup/reload config-error banner; kept separate from transient PAM/power
+    /// banners so power results or new auth attempts do not wipe it.
+    pub config_error_banner: Option<String>,
     pub last_failure: Option<String>,
 
+    eager_session: bool,
+    pending_eager_prefill: bool,
     awaiting_prompt_answer: bool,
     previous_user_before_manual: Option<(Option<usize>, Option<String>)>,
 
@@ -276,8 +285,11 @@ impl GreeterState {
             has_multiple_layouts: false,
             prompt: None,
             status_banner: None,
-            error_banner: config_error_banner,
+            error_banner: None,
+            config_error_banner,
             last_failure: None,
+            eager_session: config.general.eager_session,
+            pending_eager_prefill: false,
             awaiting_prompt_answer: false,
             previous_user_before_manual: None,
             fail_timeout: Duration::from_millis(config.general.fail_timeout_ms.into()),
@@ -290,7 +302,22 @@ impl GreeterState {
         }
     }
 
-    /// Number of characters currently in the secret password buffer.
+    /// Active error banner to display: transient auth/power error if present, else the persistent
+    /// startup/reload config-error banner.
+    pub fn effective_error_banner(&self) -> Option<&str> {
+        self.error_banner
+            .as_deref()
+            .or(self.config_error_banner.as_deref())
+    }
+
+    /// Clear transient PAM/greetd/power banners without touching [`Self::config_error_banner`].
+    pub fn clear_transient_banners(&mut self) {
+        self.status_banner = None;
+        self.error_banner = None;
+    }
+
+    /// Number of characters currently in the secret password buffer (tests only).
+    #[cfg(test)]
     pub fn password_len(&self) -> usize {
         self.password.len_chars()
     }
@@ -406,34 +433,12 @@ impl GreeterState {
         }
     }
 
-    /// Greeter-specific template variable pairs (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`,
-    /// `$FAIL`, `$ATTEMPTS`, `$LAYOUT`) for `WidgetCanvas`'s label resolver.
-    ///
-    /// All untrusted runtime values are Pango-markup-escaped.
-    pub fn extra_textvars(&self) -> Vec<(&'static str, String)> {
-        let user = escape_pango_markup(self.current_username().unwrap_or(""));
-        let display_name = escape_pango_markup(self.current_display_name().unwrap_or(""));
-        let session = escape_pango_markup(self.session_pill_label().unwrap_or(""));
-        let prompt = escape_pango_markup(self.prompt.as_deref().unwrap_or(""));
-        let fail = escape_pango_markup(self.last_failure.as_deref().unwrap_or(""));
-        let layout = escape_pango_markup(self.layout_name.as_deref().unwrap_or(""));
-        vec![
-            ("$USER", user),
-            ("$DISPLAY_NAME", display_name),
-            ("$SESSION", session),
-            ("$PROMPT", prompt),
-            ("$FAIL", fail),
-            ("$ATTEMPTS", self.failed_attempts.to_string()),
-            ("$LAYOUT", layout),
-        ]
-    }
-
     /// Resolve a `label` or `input-field` template string using `swayward_ui::textvars` plus all
     /// greeter variables (`$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`, `$FAIL`, `$ATTEMPTS`,
     /// `$LAYOUT`, `$TIME`, `$TIME12`).
     ///
-    /// Untrusted runtime values are Pango-markup-escaped before substitution, and single-pass
-    /// substitution prevents `$VAR` expansion inside substituted values.
+    /// PAM prompt/failure, user, display name, and session values are Pango-markup-escaped and
+    /// never re-scanned for `$VAR` expansion.
     pub fn resolve_template(&self, template: &str, time: (u32, u32)) -> String {
         let user = escape_pango_markup(self.current_username().unwrap_or(""));
         let display_name = escape_pango_markup(self.current_display_name().unwrap_or(""));
@@ -527,11 +532,23 @@ impl GreeterState {
     pub fn on_greetd_event(&mut self, event: GreetdEvent, now: Instant) -> bool {
         match event {
             GreetdEvent::Prompt { secret, message } => {
+                // In eager mode, a pre-submitted secret is already queued for the first Secret
+                // prompt; merge the prompt text and stay Validating instead of resetting to Idle.
+                if self.auth == AuthState::Validating && self.pending_eager_prefill && secret {
+                    self.pending_eager_prefill = false;
+                    self.prompt = Some(message);
+                    return true;
+                }
+                self.pending_eager_prefill = false;
                 self.pending_power_confirm = None;
                 self.prompt = Some(message);
                 self.awaiting_prompt_answer = true;
-                self.auth = AuthState::Idle;
-                self.auth_idle_at = None;
+                // Preserve AuthState::Invalid during fail_timeout when an eager session re-arms
+                // right after AuthFailed so the user still sees the failure ring.
+                if self.auth != AuthState::Invalid {
+                    self.auth = AuthState::Idle;
+                    self.auth_idle_at = None;
+                }
                 self.password.clear();
                 self.visible_buf.clear();
                 self.input_mode = if secret {
@@ -551,9 +568,11 @@ impl GreeterState {
                 true
             }
             GreetdEvent::AuthSucceeded { .. } => {
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
+                self.clear_transient_banners();
                 self.password.clear();
                 self.visible_buf.clear();
                 true
@@ -564,10 +583,12 @@ impl GreeterState {
                 false
             }
             GreetdEvent::AuthFailed(msg) => {
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.auth = AuthState::Invalid;
                 self.failed_attempts = self.failed_attempts.saturating_add(1);
                 self.last_failure = Some(msg);
+                self.clear_transient_banners();
                 self.prompt = None;
                 self.input_mode = InputMode::Password;
                 self.password.clear();
@@ -576,9 +597,11 @@ impl GreeterState {
                 true
             }
             GreetdEvent::Error(msg) | GreetdEvent::Fatal(msg) => {
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
+                self.status_banner = None;
                 self.error_banner = Some(msg);
                 self.prompt = None;
                 self.input_mode = InputMode::Password;
@@ -587,9 +610,11 @@ impl GreeterState {
                 true
             }
             GreetdEvent::Cancelled => {
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
+                self.clear_transient_banners();
                 self.prompt = None;
                 self.input_mode = InputMode::Password;
                 self.password.clear();
@@ -713,7 +738,9 @@ impl GreeterState {
             if changed || had_active_pam {
                 self.password.clear();
                 self.clear_at = None;
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
+                self.clear_transient_banners();
                 self.prompt = None;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
@@ -734,8 +761,10 @@ impl GreeterState {
             self.password.clear();
             self.visible_buf.clear();
             self.clear_at = None;
+            self.clear_transient_banners();
             self.input_mode = InputMode::Password;
             if had_active_pam {
+                self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.prompt = None;
                 self.auth = AuthState::Idle;
@@ -806,7 +835,9 @@ impl GreeterState {
         }
         self.password.clear();
         self.clear_at = None;
+        self.clear_transient_banners();
         let had_active_pam = self.awaiting_prompt_answer || self.auth == AuthState::Validating;
+        self.pending_eager_prefill = false;
         self.awaiting_prompt_answer = false;
         self.prompt = None;
         self.auth = AuthState::Idle;
@@ -871,6 +902,7 @@ impl GreeterState {
 
         self.password.clear();
         self.visible_buf.clear();
+        self.clear_transient_banners();
         self.input_state = InputState::Clear;
         self.clear_at = None;
         self.input_idle_at = Some(now + INPUT_IDLE_TIMEOUT);
@@ -878,6 +910,7 @@ impl GreeterState {
         if was_in_flight {
             self.auth = AuthState::Idle;
             self.auth_idle_at = None;
+            self.pending_eager_prefill = false;
             self.awaiting_prompt_answer = false;
             self.prompt = None;
             self.input_mode = InputMode::Password;
@@ -1003,6 +1036,8 @@ impl GreeterState {
 
         if self.awaiting_prompt_answer {
             self.awaiting_prompt_answer = false;
+            self.pending_eager_prefill = false;
+            self.clear_transient_banners();
             self.auth = AuthState::Validating;
             self.input_state = InputState::Idle;
             self.input_idle_at = None;
@@ -1041,6 +1076,8 @@ impl GreeterState {
         };
 
         let secret = self.password.take();
+        self.clear_transient_banners();
+        self.pending_eager_prefill = self.eager_session;
         self.auth = AuthState::Validating;
         self.input_state = InputState::Idle;
         self.input_idle_at = None;
@@ -1055,6 +1092,7 @@ impl GreeterState {
     }
 
     fn clear_active_buffer(&mut self, _now: Instant) {
+        self.clear_transient_banners();
         match self.input_mode {
             InputMode::Password => self.password.clear(),
             InputMode::VisiblePrompt | InputMode::ManualUsername => self.visible_buf.clear(),
@@ -1064,6 +1102,7 @@ impl GreeterState {
     }
 
     fn pop_char(&mut self, now: Instant) {
+        self.clear_transient_banners();
         let empty = match self.input_mode {
             InputMode::Password => {
                 self.password.pop_char();
@@ -1089,7 +1128,7 @@ impl GreeterState {
         let accepted = match self.input_mode {
             InputMode::Password => self.password.push_str(text),
             InputMode::VisiblePrompt | InputMode::ManualUsername => {
-                if self.visible_buf.len() + text.len() <= 256 {
+                if self.visible_buf.len() + text.len() <= MAX_VISIBLE_INPUT_BYTES {
                     self.visible_buf.push_str(text);
                     true
                 } else {
@@ -1098,6 +1137,7 @@ impl GreeterState {
             }
         };
         if accepted {
+            self.clear_transient_banners();
             self.keystrokes += 1;
             self.input_state = InputState::Letter;
             self.clear_at = Some(now + self.clear_after);
@@ -1352,12 +1392,123 @@ mod tests {
         assert!(st.tick(t1 + POWER_CONFIRM_TIMEOUT));
         assert_eq!(st.power_button_label(1), Some("Reboot"));
 
-        // Arm again and clear with Esc.
-        st.on_key(Keysym::Return, None, none, t1);
+        // Arm again and press at/after the deadline WITHOUT calling tick() first:
+        // must re-arm rather than firing RunPower.
+        let t2 = t1 + Duration::from_secs(10);
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, t2),
+            UiAction::Redraw
+        ));
         assert_eq!(st.power_button_label(1), Some("Reboot?"));
-        st.on_key(Keysym::Escape, None, none, t1);
+        let t_expired = t2 + POWER_CONFIRM_TIMEOUT;
+        assert!(
+            matches!(
+                st.on_key(Keysym::Return, None, none, t_expired),
+                UiAction::Redraw
+            ),
+            "expired second press without tick() must re-arm, not RunPower"
+        );
+        assert_eq!(st.power_button_label(1), Some("Reboot?"));
+        assert_eq!(st.next_deadline(), Some(t_expired + POWER_CONFIRM_TIMEOUT));
+
+        // Clear armed confirm with Esc.
+        st.on_key(Keysym::Escape, None, none, t_expired);
         assert_eq!(st.power_button_label(1), Some("Reboot"));
         assert_eq!(st.focus, FocusTarget::Input);
+    }
+
+    #[test]
+    fn eager_presubmit_ignores_stale_secret_prompt_while_validating() {
+        let mut cfg = Config::default();
+        cfg.general.eager_session = true;
+        let mut st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice", 1000)],
+            vec![session("swayward.desktop", "Swayward", "swayward")],
+            vec![],
+            None,
+        );
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // User types password and presses Enter before the eager session emits its first Prompt.
+        st.on_key(Keysym::p, Some("p"), none, now);
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, now),
+            UiAction::SubmitPassword { .. }
+        ));
+        assert_eq!(st.auth, AuthState::Validating);
+
+        // Stale Secret prompt from StartEager arrives while UI is Validating:
+        // prompt text is merged, UI stays Validating (does not flip back to Idle).
+        assert!(st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "Password:".into(),
+            },
+            now,
+        ));
+        assert_eq!(st.auth, AuthState::Validating);
+        assert_eq!(st.prompt.as_deref(), Some("Password:"));
+
+        // A follow-up second Secret prompt (e.g. 2FA PIN) DOES transition to Idle so the user can
+        // answer it.
+        assert!(st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "2FA PIN:".into(),
+            },
+            now,
+        ));
+        assert_eq!(st.auth, AuthState::Idle);
+        assert_eq!(st.prompt.as_deref(), Some("2FA PIN:"));
+    }
+
+    #[test]
+    fn stale_banners_cleared_on_activity_while_config_error_persists() {
+        let cfg = Config::default();
+        let mut st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice", 1000), user("bob", "Bob", 1001)],
+            vec![session("swayward.desktop", "Swayward", "swayward")],
+            vec![],
+            Some("Config error: bad syntax".into()),
+        );
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        assert_eq!(
+            st.effective_error_banner(),
+            Some("Config error: bad syntax")
+        );
+
+        // PAM Info + ErrorBanner appear.
+        st.on_greetd_event(GreetdEvent::Info("Place finger".into()), now);
+        st.on_greetd_event(GreetdEvent::ErrorBanner("2 attempts left".into()), now);
+        assert_eq!(st.status_banner.as_deref(), Some("Place finger"));
+        assert_eq!(st.effective_error_banner(), Some("2 attempts left"));
+
+        // Typing clears transient PAM banners while keeping config_error_banner intact.
+        st.on_key(Keysym::a, Some("a"), none, now);
+        assert_eq!(st.status_banner, None);
+        assert_eq!(st.error_banner, None);
+        assert_eq!(
+            st.effective_error_banner(),
+            Some("Config error: bad syntax")
+        );
+
+        // Escape and Cancelled also clear transient banners.
+        st.on_greetd_event(GreetdEvent::Info("Retry".into()), now);
+        st.on_greetd_event(GreetdEvent::Error("IPC hiccup".into()), now);
+        st.on_key(Keysym::Escape, None, none, now);
+        assert_eq!(st.status_banner, None);
+        assert_eq!(st.error_banner, None);
+        assert_eq!(
+            st.effective_error_banner(),
+            Some("Config error: bad syntax")
+        );
     }
 
     #[test]

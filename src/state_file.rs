@@ -95,6 +95,24 @@ pub fn save(state_dir: &Path, state: &PersistedState) -> bool {
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn try_save(dir: &Path, state: &PersistedState) -> std::io::Result<()> {
+    try_save_with(dir, state, |_| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        dir.join(format!(
+            ".{FILE_NAME}.{:x}{:x}{n:x}",
+            std::process::id(),
+            nanos
+        ))
+    })
+}
+
+fn try_save_with(
+    dir: &Path,
+    state: &PersistedState,
+    mut next_tmp: impl FnMut(usize) -> std::path::PathBuf,
+) -> std::io::Result<()> {
     if !dir.is_dir() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -103,16 +121,8 @@ fn try_save(dir: &Path, state: &PersistedState) -> std::io::Result<()> {
     }
     let data = state.to_kdl();
     let mut last_err = None;
-    for _ in 0..16 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(
-            ".{FILE_NAME}.{:x}{:x}{n:x}",
-            std::process::id(),
-            nanos
-        ));
+    for attempt in 0..16 {
+        let tmp = next_tmp(attempt);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -150,7 +160,9 @@ pub fn resolve_user<'a>(
         .or_else(|| users.first())
 }
 
-/// Resolve the initial session by id with the same precedence.
+/// Resolve the initial session by id with the same precedence. Matches either the full session id
+/// (e.g. `swayward.desktop` or a custom-session id) or the bare `.desktop` stem (`swayward`), with
+/// exact matches taking precedence over stem matches.
 pub fn resolve_session<'a>(
     default: Option<&str>,
     state: &PersistedState,
@@ -159,7 +171,13 @@ pub fn resolve_session<'a>(
     [default, state.last_session.as_deref()]
         .into_iter()
         .flatten()
-        .find_map(|n| sessions.iter().find(|s| s.id == n))
+        .find_map(|n| {
+            sessions.iter().find(|s| s.id == n).or_else(|| {
+                sessions
+                    .iter()
+                    .find(|s| s.id.strip_suffix(".desktop") == Some(n))
+            })
+        })
         .or_else(|| sessions.first())
 }
 
@@ -220,17 +238,28 @@ mod tests {
 
     #[test]
     fn existing_temp_name_not_clobbered() {
-        // create_new semantics: a pre-existing file at the temp path is an error.
         let d = tmp("excl");
         fs::create_dir_all(&d).unwrap();
-        let p = d.join("t");
-        fs::write(&p, "x").unwrap();
-        let e = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p)
-            .unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        let colliding = d.join(".state.kdl.colliding");
+        let fresh = d.join(".state.kdl.fresh");
+        fs::write(&colliding, "preserve-me").unwrap();
+
+        let mut attempts = 0;
+        let state = st("alice", "swayward.desktop");
+        try_save_with(&d, &state, |attempt| {
+            attempts += 1;
+            if attempt == 0 {
+                colliding.clone()
+            } else {
+                fresh.clone()
+            }
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read_to_string(&colliding).unwrap(), "preserve-me");
+        assert!(!fresh.exists());
+        assert_eq!(load(&d), state);
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -292,6 +321,18 @@ mod tests {
                 .unwrap()
                 .id,
             "s2.desktop"
+        );
+        assert_eq!(
+            resolve_session(Some("s2"), &state, &sessions).unwrap().id,
+            "s2.desktop"
+        );
+        // Exact match takes precedence over `.desktop` stem match.
+        let custom_and_desktop = [sess("s2.desktop"), sess("s2")];
+        assert_eq!(
+            resolve_session(Some("s2"), &state, &custom_and_desktop)
+                .unwrap()
+                .id,
+            "s2"
         );
         assert_eq!(
             resolve_session(None, &state, &sessions).unwrap().id,

@@ -395,7 +395,102 @@ fn run_capture(argv: &[String], timeout: Duration, want_stdout: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "swg-power-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn process_alive(pid: libc::pid_t) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 only checks process existence.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return false;
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, after)) = stat.rsplit_once(')') {
+                if after.trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn wait_until_dead(pid: libc::pid_t, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !process_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        !process_alive(pid)
+    }
+
+    fn read_pid_file(path: &Path) -> libc::pid_t {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read pid file {}: {e}", path.display()))
+            .trim()
+            .parse::<libc::pid_t>()
+            .expect("valid pid")
+    }
+
+    /// Ensures a spawned helper process is killed even if a test assertion panics.
+    struct PidGuard(Option<libc::pid_t>);
+
+    impl PidGuard {
+        fn new(pid: libc::pid_t) -> Self {
+            Self(Some(pid))
+        }
+
+        fn kill_and_wait(&mut self) -> bool {
+            if let Some(pid) = self.0.take() {
+                // SAFETY: sending SIGKILL to a test helper PID we spawned.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                wait_until_dead(pid, Duration::from_secs(2))
+            } else {
+                true
+            }
+        }
+    }
+
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            let _ = self.kill_and_wait();
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     struct P(bool, bool);
     impl FirmwareProbe for P {
@@ -500,47 +595,89 @@ mod tests {
 
     #[test]
     fn detached_grandchild_holding_stderr_does_not_hang() {
-        // setsid'd grandchild escapes killpg and keeps stderr open for 5 s.
-        let script = "setsid sleep 5 & exit 0";
+        let dir = TempDir::new("detached");
+        // Success path: setsid'd grandchild escapes killpg, signals readiness by writing its PID,
+        // and keeps stderr open while sleeping.
+        let pid_ok = dir.0.join("ok.pid");
+        let script = format!(
+            "setsid sh -c 'echo $$ > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"; exec sleep 30' </dev/null >/dev/null & \
+             i=0; while [ ! -f \"{0}\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; \
+             [ -f \"{0}\" ] || exit 99; \
+             exit 0",
+            pid_ok.display()
+        );
         let t = Instant::now();
         let r = execute(
             PowerAction::Reboot,
-            Some(&sv(&["sh", "-c", script])),
+            Some(&sv(&["sh", "-c", &script])),
             false,
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         );
+        let pid = read_pid_file(&pid_ok);
+        let mut guard = PidGuard::new(pid);
         assert_eq!(r, Ok(Outcome::Ran));
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        // Same on failure: stderr already written is still reported.
-        let script = "echo boom >&2; setsid sleep 5 & exit 2";
+        assert!(
+            process_alive(pid),
+            "detached grandchild should still be alive after leader exit"
+        );
+        assert!(guard.kill_and_wait(), "failed to clean up detached helper");
+
+        // Failure path: stderr already written is still reported without hanging on detached
+        // writer.
+        let pid_err = dir.0.join("err.pid");
+        let script = format!(
+            "echo boom >&2; \
+             setsid sh -c 'echo $$ > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"; exec sleep 30' </dev/null >/dev/null & \
+             i=0; while [ ! -f \"{0}\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; \
+             [ -f \"{0}\" ] || exit 99; \
+             exit 2",
+            pid_err.display()
+        );
         let t = Instant::now();
         let r = execute(
             PowerAction::Reboot,
-            Some(&sv(&["sh", "-c", script])),
+            Some(&sv(&["sh", "-c", &script])),
             false,
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         );
+        let pid = read_pid_file(&pid_err);
+        let mut guard = PidGuard::new(pid);
         assert!(r.unwrap_err().contains("boom"));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(
+            process_alive(pid),
+            "detached grandchild should still be alive after failing leader exit"
+        );
+        assert!(guard.kill_and_wait(), "failed to clean up detached helper");
     }
 
     #[test]
     fn normal_exit_kills_leftover_group_members() {
-        // Same-group background child must be killed after leader exits.
-        let dir = std::env::temp_dir().join(format!("swg-grp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("late");
-        let script = format!("(sleep 0.5; touch {}) & exit 0", f.display());
+        // Same-group background child acknowledges startup via PID file and must be killed when
+        // the leader exits normally.
+        let dir = TempDir::new("grp-normal");
+        let pid_file = dir.0.join("child.pid");
+        let script = format!(
+            "sh -c 'echo $$ > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"; exec sleep 30' & \
+             i=0; while [ ! -f \"{0}\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; \
+             [ -f \"{0}\" ] || exit 99; \
+             exit 0",
+            pid_file.display()
+        );
         let r = execute(
             PowerAction::Reboot,
             Some(&sv(&["sh", "-c", &script])),
             false,
             DEFAULT_TIMEOUT,
         );
+        let pid = read_pid_file(&pid_file);
+        let _guard = PidGuard::new(pid);
         assert_eq!(r, Ok(Outcome::Ran));
-        thread::sleep(Duration::from_millis(900));
-        assert!(!f.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            wait_until_dead(pid, Duration::from_secs(2)),
+            "background group member (pid {pid}) survived normal leader exit"
+        );
     }
 
     #[test]
@@ -581,16 +718,161 @@ mod tests {
     }
 
     #[test]
+    fn fallback_order_and_policy_denial() {
+        if let Ok(mode) = std::env::var("SWAYWARDGREET_TEST_POWER_FALLBACK") {
+            let log_path = PathBuf::from(std::env::var("SWAYWARDGREET_TEST_POWER_LOG").unwrap());
+            match mode.as_str() {
+                "missing_first" => {
+                    let r = execute(PowerAction::Reboot, None, false, DEFAULT_TIMEOUT);
+                    assert_eq!(r, Ok(Outcome::Ran));
+                    let log = std::fs::read_to_string(&log_path).unwrap();
+                    assert_eq!(log, "busctl\n");
+                }
+                "policy_denial" => {
+                    let r = execute(PowerAction::Reboot, None, false, DEFAULT_TIMEOUT);
+                    let err = r.unwrap_err();
+                    assert!(err.contains("Access denied"), "{err}");
+                    let log = std::fs::read_to_string(&log_path).unwrap();
+                    assert_eq!(log, "systemctl\n");
+                }
+                "firmware_step2_fail" => {
+                    let r = execute(PowerAction::RebootToFirmware, None, false, DEFAULT_TIMEOUT);
+                    let err = r.unwrap_err();
+                    assert!(err.contains("reboot denied"), "{err}");
+                    let log = std::fs::read_to_string(&log_path).unwrap();
+                    assert_eq!(log, "busctl:SetRebootToFirmwareSetup\nbusctl:Reboot\n");
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let run_case = |mode: &str, setup: &dyn Fn(&Path, &Path)| {
+            let dir = TempDir::new(mode);
+            let bin = dir.0.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = dir.0.join("calls.log");
+            setup(&bin, &log);
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "power::tests::fallback_order_and_policy_denial",
+                    "--test-threads=1",
+                ])
+                .env("PATH", &bin)
+                .env("SWAYWARDGREET_TEST_POWER_FALLBACK", mode)
+                .env("SWAYWARDGREET_TEST_POWER_LOG", &log)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Missing first binary (systemctl absent) falls back to busctl and stops.
+        run_case("missing_first", &|bin, log| {
+            write_script(
+                bin,
+                "busctl",
+                &format!("#!/bin/sh\necho busctl >> \"{}\"\nexit 0\n", log.display()),
+            );
+            write_script(
+                bin,
+                "loginctl",
+                &format!(
+                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
+                    log.display()
+                ),
+            );
+        });
+
+        // 2. Non-ENOENT failure (policy denial) does NOT fall through to busctl or loginctl.
+        run_case("policy_denial", &|bin, log| {
+            write_script(
+                bin,
+                "systemctl",
+                &format!(
+                    "#!/bin/sh\necho systemctl >> \"{}\"\necho 'Access denied' >&2\nexit 1\n",
+                    log.display()
+                ),
+            );
+            write_script(
+                bin,
+                "busctl",
+                &format!("#!/bin/sh\necho busctl >> \"{}\"\nexit 0\n", log.display()),
+            );
+            write_script(
+                bin,
+                "loginctl",
+                &format!(
+                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
+                    log.display()
+                ),
+            );
+        });
+
+        // 3. Firmware reboot: step 1 succeeds, step 2 fails -> never invokes loginctl.
+        run_case("firmware_step2_fail", &|bin, log| {
+            write_script(
+                bin,
+                "busctl",
+                &format!(
+                    "#!/bin/sh\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$a\" = \"SetRebootToFirmwareSetup\" ]; then\n\
+                         echo busctl:SetRebootToFirmwareSetup >> \"{0}\"\n\
+                         exit 0\n\
+                       fi\n\
+                       if [ \"$a\" = \"Reboot\" ]; then\n\
+                         echo busctl:Reboot >> \"{0}\"\n\
+                         echo 'reboot denied' >&2\n\
+                         exit 1\n\
+                       fi\n\
+                     done\n\
+                     exit 2\n",
+                    log.display()
+                ),
+            );
+            write_script(
+                bin,
+                "loginctl",
+                &format!(
+                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
+                    log.display()
+                ),
+            );
+        });
+    }
+
+    #[test]
     fn timeout_kills_process_group() {
+        let dir = TempDir::new("grp-timeout");
+        let pid_file = dir.0.join("child.pid");
+        let script = format!(
+            "sh -c 'echo $$ > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"; exec sleep 30' & \
+             i=0; while [ ! -f \"{0}\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; \
+             exec sleep 30",
+            pid_file.display()
+        );
         let t = Instant::now();
         let r = execute(
             PowerAction::Suspend,
-            Some(&sv(&["sh", "-c", "sleep 10 & sleep 10"])),
+            Some(&sv(&["sh", "-c", &script])),
             false,
-            Duration::from_millis(100),
+            Duration::from_millis(250),
         );
+        let pid = read_pid_file(&pid_file);
+        let _guard = PidGuard::new(pid);
         assert!(r.unwrap_err().contains("timed out"));
         assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(
+            wait_until_dead(pid, Duration::from_secs(2)),
+            "background group member (pid {pid}) survived timeout killpg"
+        );
     }
 
     #[test]

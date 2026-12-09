@@ -1,11 +1,8 @@
 //! KDL configuration (`/etc/swaywardgreet/config.kdl`).
 //!
 //! Shared visual vocabulary, widgets, animations and `include` live in `swayward_ui::config`.
-//! The greeter-specific root sections (`general`, `user`, `session`, `power`, `bindings`,
-//! `user-selector`, `session-selector`) live here.
-
-// Not every setting has a consumer yet.
-#![allow(dead_code)]
+//! The greeter-specific root sections (`general`, `user`, `session`, `custom-session`, `power`,
+//! `bindings`, `user-selector`, `session-selector`) live here.
 
 mod decode;
 pub mod validate;
@@ -70,7 +67,7 @@ fn default_widgets() -> Vec<Widget> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct General {
     pub hide_cursor: bool,
-    /// Create the greetd session as soon as the user is known, instead of on first input.
+    /// Create the greetd session as soon as the user is known, instead of on first submit.
     pub eager_session: bool,
     /// How long the failed-login state shows.
     pub fail_timeout_ms: u32,

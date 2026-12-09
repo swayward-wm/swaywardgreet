@@ -174,19 +174,6 @@ impl ControlsRenderer {
         (layout, elements)
     }
 
-    /// Render controls using a caller-supplied [`ControlsLayout`].
-    pub fn render_with_layout(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        scale: f64,
-        config: &Config,
-        state: &GreeterState,
-        layout: &ControlsLayout,
-    ) -> Vec<LockElement> {
-        let _ = self.prepare_text_caches(renderer, scale, config, state);
-        self.emit_elements(renderer, scale, config, state, layout)
-    }
-
     fn prepare_text_caches(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -240,7 +227,7 @@ impl ControlsRenderer {
             power_texts.push(ctrl.text.logical_size());
         }
 
-        let error_text = if let Some(msg) = state.error_banner.as_deref() {
+        let error_text = if let Some(msg) = state.effective_error_banner() {
             self.error_banner.text.update(
                 renderer,
                 msg,

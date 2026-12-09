@@ -592,3 +592,18 @@ fn empty_executables_are_rejected() {
     }
     assert!(!parse_err("custom-session \"x\" { exec \"a\"; }"));
 }
+
+#[test]
+fn power_single_string_command_uses_shell_quoting() {
+    let c = parse(r#"power { reboot { command "sh -c 'echo hello world'"; }; }"#).config;
+    assert_eq!(
+        c.power.overrides[&PowerActionKind::Reboot]
+            .command
+            .as_deref()
+            .unwrap(),
+        ["sh", "-c", "echo hello world"]
+    );
+    assert!(parse_err(
+        r#"power { reboot { command "sh -c 'unterminated"; }; }"#
+    ));
+}

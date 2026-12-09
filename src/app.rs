@@ -207,21 +207,59 @@ fn ctrl_active(modifiers: Modifiers, raw: RawModifiers) -> bool {
     modifiers.ctrl && (raw.depressed | raw.latched) & MOD_CONTROL != 0
 }
 
+/// Per-keyboard XKB state and recency metadata used to choose which keyboard drives the UI's
+/// `$LAYOUT` and caps/num-lock indicators.
 #[derive(Default)]
 struct KeyboardState {
     modifiers: Modifiers,
     ctrl: bool,
     layout: u32,
     layout_names: Vec<String>,
+    /// Monotonic `App::input_clock` stamp of the last real input event from this keyboard (key
+    /// press, or a modifier change that is not the compositor's post-enter sync).
     last_input: u64,
+    /// Set on `wl_keyboard::enter` and cleared on the first `modifiers` event so the compositor's
+    /// immediate post-enter modifier sync does not make an idle keyboard the active one.
     initial_modifiers_pending: bool,
+    /// Surface currently holding this keyboard's focus, if any.
     focus: Option<wl_surface::WlSurface>,
 }
 
+/// The keyboard that most recently produced real input (key press, or a modifier change that is
+/// not the post-enter sync) drives caps/num/layout; ties prefer one with a parsed keymap.
 fn active_keyboard<'a>(
     keyboards: impl Iterator<Item = &'a KeyboardState>,
 ) -> Option<&'a KeyboardState> {
     keyboards.max_by_key(|k| (k.last_input, !k.layout_names.is_empty()))
+}
+
+/// Logical-pixel accumulation threshold for continuous (touchpad / high-res) vertical scroll
+/// events before cycling a user or session pill by one step.
+const CONTINUOUS_SCROLL_THRESHOLD: f64 = 15.0;
+
+/// Convert a pointer vertical axis frame into discrete scroll steps (`-N..=N`).
+///
+/// Discrete wheel detents step immediately and clear any fractional accumulator. Continuous
+/// deltas (touchpads where `discrete == 0`) accumulate until crossing
+/// [`CONTINUOUS_SCROLL_THRESHOLD`], and `stop` resets the fractional remainder.
+fn accumulate_scroll_steps(accum: &mut f64, discrete: i32, absolute: f64, stop: bool) -> i32 {
+    if discrete != 0 {
+        *accum = 0.0;
+        return discrete;
+    }
+    let mut steps = 0;
+    if absolute.is_finite() && absolute != 0.0 {
+        *accum += absolute;
+        while accum.abs() >= CONTINUOUS_SCROLL_THRESHOLD {
+            let dir = if *accum > 0.0 { 1 } else { -1 };
+            steps += dir;
+            *accum -= f64::from(dir) * CONTINUOUS_SCROLL_THRESHOLD;
+        }
+    }
+    if stop {
+        *accum = 0.0;
+    }
+    steps
 }
 
 /// Client-side key repeater for BackSpace, Delete, and arrow keys.
@@ -390,6 +428,7 @@ struct SeatInput {
     pointer_enter_serial: Option<u32>,
     last_cursor_kind: Option<CursorKind>,
     fallback_cursor: Option<(SlotPool, ShmBuffer)>,
+    scroll_accum_y: f64,
 }
 
 impl SeatInput {
@@ -451,6 +490,11 @@ pub struct App {
     timer: Option<RegistrationToken>,
     /// Last session id sent to `greetd` in eager mode.
     last_eager_session_id: Option<String>,
+    /// Consecutive `GreetdEvent::Error` count while re-arming eager sessions (bounds retry loop).
+    eager_error_streak: u32,
+    /// Scheduled backoff deadline to re-arm an eager session after a transient
+    /// `GreetdEvent::Error`.
+    eager_rearm_at: Option<Instant>,
     /// Set when the event loop should exit.
     exit: Option<ExitCode>,
 }
@@ -569,7 +613,8 @@ fn setup_gpu(
 }
 
 /// Process a single [`GreetdEvent`] against `state`, persisting `state.kdl` on `AuthSucceeded`
-/// (unless `preview` is true) and returning `Some(ExitCode::SUCCESS)` on `SessionStarted`.
+/// (unless `preview` is true), returning `Some(ExitCode::SUCCESS)` on `SessionStarted`, and
+/// returning `Some(ExitCode::FAILURE)` on `Fatal` so greetd/the wrapper restarts the greeter.
 pub fn process_greetd_event(
     event: GreetdEvent,
     state: &mut GreeterState,
@@ -597,6 +642,11 @@ pub fn process_greetd_event(
         GreetdEvent::SessionStarted => {
             let _ = state.on_greetd_event(event, now);
             (false, Some(ExitCode::SUCCESS))
+        }
+        GreetdEvent::Fatal(ref msg) => {
+            tracing::error!("fatal greetd error, exiting: {msg}");
+            let redraw = state.on_greetd_event(event, now);
+            (redraw, Some(ExitCode::FAILURE))
         }
         other => {
             let redraw = state.on_greetd_event(other, now);
@@ -757,6 +807,8 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
         preview_watcher,
         timer: None,
         last_eager_session_id: None,
+        eager_error_streak: 0,
+        eager_rearm_at: None,
         exit: None,
     };
 
@@ -1056,6 +1108,9 @@ impl App {
         if let Some(deadline) = self.state.next_deadline() {
             delay = delay.min(deadline.saturating_duration_since(now));
         }
+        if let Some(rearm) = self.eager_rearm_at {
+            delay = delay.min(rearm.saturating_duration_since(now));
+        }
         let clock_now = self.fade.clock().now();
         if let Some(wake) = self
             .surfaces
@@ -1081,7 +1136,14 @@ impl App {
         if self.exit.is_some() {
             return;
         }
-        let _ = self.state.tick(Instant::now());
+        let now = Instant::now();
+        let _ = self.state.tick(now);
+        if let Some(rearm) = self.eager_rearm_at {
+            if now >= rearm {
+                self.eager_rearm_at = None;
+                self.maybe_start_eager_session();
+            }
+        }
         // Always draw on timer tick: animations, state deadlines, field fades, and minute ticks
         // all expect a frame (WidgetCanvas damage-tracks unchanged frames cheaply).
         self.draw_all();
@@ -1128,10 +1190,16 @@ impl App {
                 session_cmd,
                 session_env,
             } => {
-                if let Err(err) = self
-                    .greetd
-                    .submit(username, secret, session_cmd, session_env)
-                {
+                self.eager_error_streak = 0;
+                self.eager_rearm_at = None;
+                let res = if self.config.general.eager_session {
+                    self.greetd
+                        .prefill_secret(username, secret, session_cmd, session_env)
+                } else {
+                    self.greetd
+                        .submit(username, secret, session_cmd, session_env)
+                };
+                if let Err(err) = res {
                     tracing::error!("greetd worker channel closed: {err}");
                     self.state.error_banner = Some("greetd worker is unavailable".to_owned());
                 }
@@ -1161,6 +1229,8 @@ impl App {
                 self.draw_all();
             }
             UiAction::UserChanged { username } => {
+                self.eager_error_streak = 0;
+                self.eager_rearm_at = None;
                 self.greetd.cancel();
                 if self.config.general.eager_session {
                     let (cmd, env, sess_id) = match self.state.current_session() {
@@ -1228,7 +1298,25 @@ impl App {
 
     fn drain_greetd_events(&mut self) {
         let mut needs_redraw = false;
+        let mut rearm_immediate = false;
+        let mut rearm_with_backoff = false;
+
         while let Ok(ev) = self.greetd.try_recv() {
+            match &ev {
+                GreetdEvent::Prompt { .. } | GreetdEvent::AuthSucceeded { .. } => {
+                    self.eager_error_streak = 0;
+                    self.eager_rearm_at = None;
+                }
+                GreetdEvent::AuthFailed(_) | GreetdEvent::Cancelled => {
+                    self.eager_error_streak = 0;
+                    self.eager_rearm_at = None;
+                    rearm_immediate = true;
+                }
+                GreetdEvent::Error(_) => {
+                    rearm_with_backoff = true;
+                }
+                _ => {}
+            }
             let (redraw, exit) = process_greetd_event(
                 ev,
                 &mut self.state,
@@ -1243,6 +1331,18 @@ impl App {
                 return;
             }
         }
+
+        if self.config.general.eager_session {
+            if rearm_immediate {
+                self.maybe_start_eager_session();
+            } else if rearm_with_backoff && self.eager_error_streak < 5 {
+                let backoff = Duration::from_millis(200 * (1u64 << self.eager_error_streak.min(4)));
+                self.eager_error_streak += 1;
+                self.eager_rearm_at = Some(Instant::now() + backoff);
+                self.reschedule_timer();
+            }
+        }
+
         if needs_redraw {
             self.draw_all();
         }
@@ -1291,7 +1391,7 @@ impl App {
             Err(err) => {
                 let banner = err.banner();
                 tracing::warn!("preview: config reload failed: {banner}");
-                self.state.error_banner = Some(banner);
+                self.state.config_error_banner = Some(banner);
                 self.draw_all();
             }
         }
@@ -1312,6 +1412,7 @@ impl App {
                     pointer_enter_serial: None,
                     last_cursor_kind: None,
                     fallback_cursor: None,
+                    scroll_accum_y: 0.0,
                 });
                 self.inputs.len() - 1
             }
@@ -1884,6 +1985,9 @@ impl KeyboardHandler for App {
         raw: RawModifiers,
         layout: u32,
     ) {
+        // Only treat this modifier event as real input (`speaks`) once the compositor's initial
+        // post-enter modifier sync has already been consumed, so an idle keyboard gaining focus
+        // does not steal active-keyboard status for `$LAYOUT` / caps-lock display.
         let speaks = self
             .input_of(keyboard)
             .is_some_and(|i| !i.keys.initial_modifiers_pending);
@@ -1956,6 +2060,7 @@ impl PointerHandler for App {
                         input.pointer_surface = None;
                         input.pointer_enter_serial = None;
                         input.last_cursor_kind = None;
+                        input.scroll_accum_y = 0.0;
                     }
                 }
                 PointerEventKind::Motion { .. } => {
@@ -1991,12 +2096,25 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    let delta = if vertical.discrete != 0 {
-                        f64::from(vertical.discrete)
+                    let steps = if let Some(input) = self.inputs.iter_mut().find(|i| {
+                        i.pointer.as_ref().map(PointerDevice::wl_pointer) == Some(pointer)
+                    }) {
+                        accumulate_scroll_steps(
+                            &mut input.scroll_accum_y,
+                            vertical.discrete,
+                            vertical.absolute,
+                            vertical.stop,
+                        )
                     } else {
-                        vertical.absolute
+                        let mut scratch = 0.0;
+                        accumulate_scroll_steps(
+                            &mut scratch,
+                            vertical.discrete,
+                            vertical.absolute,
+                            vertical.stop,
+                        )
                     };
-                    if delta == 0.0 {
+                    if steps == 0 {
                         continue;
                     }
                     let id = event.surface.id().protocol_id();
@@ -2007,12 +2125,15 @@ impl PointerHandler for App {
                         .filter(|s| self.active_output.is_active(s.surface_id()))
                         .map(|s| s.layout.clone());
                     if let Some(layout) = layout {
-                        let action = self.state.on_pointer_scroll(
-                            &layout,
-                            Point::from(event.position),
-                            delta,
-                        );
-                        self.dispatch_ui_action(action);
+                        let delta = f64::from(steps.signum());
+                        for _ in 0..steps.unsigned_abs() {
+                            let action = self.state.on_pointer_scroll(
+                                &layout,
+                                Point::from(event.position),
+                                delta,
+                            );
+                            self.dispatch_ui_action(action);
+                        }
                     }
                 }
                 _ => {}
@@ -2148,6 +2269,161 @@ mod tests {
         assert_eq!(exit, Some(ExitCode::SUCCESS));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_greetd_event_exits_with_failure() {
+        let dir = std::env::temp_dir().join(format!("swg-app-fatal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (config, mut state) = make_test_state();
+        let (redraw, exit) = process_greetd_event(
+            GreetdEvent::Fatal("socket gone".into()),
+            &mut state,
+            &config,
+            &dir,
+            false,
+            Instant::now(),
+        );
+        assert!(redraw);
+        assert_eq!(exit, Some(ExitCode::FAILURE));
+        assert_eq!(state.error_banner.as_deref(), Some("socket gone"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_last_opt_out_controls_persistence_and_initial_selection() {
+        let dir = std::env::temp_dir().join(format!("swg-app-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let users = vec![
+            UserEntry {
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                uid: 1000,
+                home: PathBuf::from("/home/alice"),
+                shell: PathBuf::from("/bin/bash"),
+            },
+            UserEntry {
+                username: "bob".into(),
+                display_name: "Bob".into(),
+                uid: 1001,
+                home: PathBuf::from("/home/bob"),
+                shell: PathBuf::from("/bin/bash"),
+            },
+        ];
+        let sessions = vec![
+            Session {
+                id: "swayward.desktop".into(),
+                name: "Swayward".into(),
+                cmd: vec!["swayward".into()],
+                env: vec![],
+                desktop_names: vec![],
+            },
+            Session {
+                id: "niri.desktop".into(),
+                name: "Niri".into(),
+                cmd: vec!["niri".into()],
+                env: vec![],
+                desktop_names: vec![],
+            },
+        ];
+        let stale = PersistedState {
+            last_user: Some("bob".into()),
+            last_session: Some("niri.desktop".into()),
+        };
+        let now = Instant::now();
+
+        // Case 1: user.remember_last = false, session.remember_last = true.
+        let mut cfg = Config::default();
+        cfg.user.remember_last = false;
+        cfg.session.remember_last = true;
+        let mut st = GreeterState::new(&cfg, &stale, users.clone(), sessions.clone(), vec![], None);
+        assert_eq!(st.current_username(), Some("alice"));
+        assert_eq!(
+            st.current_session().map(|s| s.id.as_str()),
+            Some("niri.desktop")
+        );
+        process_greetd_event(
+            GreetdEvent::AuthSucceeded {
+                username: "bob".into(),
+            },
+            &mut st,
+            &cfg,
+            &dir,
+            false,
+            now,
+        );
+        let loaded = state_file::load(&dir);
+        assert_eq!(loaded.last_user, None);
+        assert_eq!(loaded.last_session.as_deref(), Some("niri.desktop"));
+
+        // Case 2: user.remember_last = true, session.remember_last = false.
+        let mut cfg = Config::default();
+        cfg.user.remember_last = true;
+        cfg.session.remember_last = false;
+        let mut st = GreeterState::new(&cfg, &stale, users.clone(), sessions.clone(), vec![], None);
+        assert_eq!(st.current_username(), Some("bob"));
+        assert_eq!(
+            st.current_session().map(|s| s.id.as_str()),
+            Some("swayward.desktop")
+        );
+        process_greetd_event(
+            GreetdEvent::AuthSucceeded {
+                username: "bob".into(),
+            },
+            &mut st,
+            &cfg,
+            &dir,
+            false,
+            now,
+        );
+        let loaded = state_file::load(&dir);
+        assert_eq!(loaded.last_user.as_deref(), Some("bob"));
+        assert_eq!(loaded.last_session, None);
+
+        // Case 3: both remember_last = false.
+        let mut cfg = Config::default();
+        cfg.user.remember_last = false;
+        cfg.session.remember_last = false;
+        let mut st = GreeterState::new(&cfg, &stale, users, sessions, vec![], None);
+        assert_eq!(st.current_username(), Some("alice"));
+        assert_eq!(
+            st.current_session().map(|s| s.id.as_str()),
+            Some("swayward.desktop")
+        );
+        process_greetd_event(
+            GreetdEvent::AuthSucceeded {
+                username: "bob".into(),
+            },
+            &mut st,
+            &cfg,
+            &dir,
+            false,
+            now,
+        );
+        let loaded = state_file::load(&dir);
+        assert_eq!(loaded, PersistedState::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touchpad_scroll_accumulates_until_threshold_and_resets_on_stop() {
+        let mut accum = 0.0;
+        // Small continuous frames below 15.0 logical px do not step.
+        assert_eq!(accumulate_scroll_steps(&mut accum, 0, 5.0, false), 0);
+        assert_eq!(accumulate_scroll_steps(&mut accum, 0, 5.0, false), 0);
+        // Crossing 15.0 produces one step and retains remainder.
+        assert_eq!(accumulate_scroll_steps(&mut accum, 0, 6.0, false), 1);
+        assert!((accum - 1.0).abs() < 1e-6);
+        // Stop resets remainder.
+        assert_eq!(accumulate_scroll_steps(&mut accum, 0, 0.0, true), 0);
+        assert_eq!(accum, 0.0);
+        // Negative scroll steps backward.
+        assert_eq!(accumulate_scroll_steps(&mut accum, 0, -16.0, false), -1);
+        // Discrete wheel steps immediately and clears accumulator.
+        assert_eq!(accumulate_scroll_steps(&mut accum, 1, 0.0, false), 1);
+        assert_eq!(accum, 0.0);
     }
 
     #[test]

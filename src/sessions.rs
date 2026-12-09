@@ -4,8 +4,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_WAYLAND_DIRS: &[&str] = &["/usr/share/wayland-sessions"];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     /// `.desktop` filename or custom session id.

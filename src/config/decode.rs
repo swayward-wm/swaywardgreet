@@ -318,12 +318,21 @@ fn decode_power<S: ErrorSpan>(
                 let ov = power.overrides.entry(kind).or_default();
                 for c in child.children() {
                     match &**c.node_name {
-                        // One argument is a command line split on whitespace; several are argv.
-                        // Never run through a shell.
+                        // One argument is split with simple shell quoting; several are passed as
+                        // argv directly. Never run through a shell.
                         "command" => {
                             let mut argv = args::<_, String>(c, ctx)?;
                             if let [one] = &argv[..] {
-                                argv = one.split_whitespace().map(str::to_owned).collect();
+                                match crate::power::shell_split(one) {
+                                    Ok(split) => argv = split,
+                                    Err(msg) => {
+                                        ctx.emit_error(DecodeError::conversion(
+                                            &c.arguments[0].literal,
+                                            msg,
+                                        ));
+                                        continue;
+                                    }
+                                }
                             }
                             if argv.first().is_none_or(|a| a.trim().is_empty()) {
                                 ctx.emit_error(DecodeError::missing(
@@ -398,7 +407,7 @@ fn decode_selector<S: ErrorSpan>(
 /// A config file starts from the defaults with **no widgets**: a file that defines none gets the
 /// default look, any widget replaces the default set entirely.
 ///
-/// Also returns the warnings raised by [`sanitize`].
+/// Also returns the warnings raised by [`sanitize`] and any `~`-path warnings.
 pub fn parse(
     path: &Path,
     text: &str,

@@ -67,6 +67,7 @@ pub struct ControlsLayout {
 
 impl ControlsLayout {
     /// Compute logical layout using pure text-size estimates (no Pango/GLES required).
+    #[cfg(test)]
     pub fn compute(
         viewport_logical: Size<f64, Logical>,
         config: &Config,
@@ -121,7 +122,7 @@ impl ControlsLayout {
             EDGE_MARGIN
         };
 
-        let error_banner = state.error_banner.as_deref().map(|msg| {
+        let error_banner = state.effective_error_banner().map(|msg| {
             let text_size = measured
                 .error_text
                 .unwrap_or_else(|| estimate_text_size(msg, "Sans 12"));

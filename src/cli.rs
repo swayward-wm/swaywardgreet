@@ -129,19 +129,47 @@ mod tests {
 
     #[test]
     fn config_env_and_default() {
-        // Single test touches the env var to avoid races.
-        std::env::remove_var("SWAYWARDGREET_CONFIG");
-        assert_eq!(
-            parse(&[]).config,
-            PathBuf::from("/etc/swaywardgreet/config.kdl")
-        );
-        std::env::set_var("SWAYWARDGREET_CONFIG", "/tmp/env.kdl");
-        assert_eq!(parse(&[]).config, PathBuf::from("/tmp/env.kdl"));
-        assert_eq!(
-            parse(&["-c", "/tmp/x.kdl"]).config,
-            PathBuf::from("/tmp/x.kdl")
-        );
-        std::env::remove_var("SWAYWARDGREET_CONFIG");
+        // Run env-var precedence checks in isolated subprocesses so the test runner's
+        // process environment is never mutated in parallel.
+        if let Ok(mode) = std::env::var("SWAYWARDGREET_TEST_CLI_ENV_MODE") {
+            match mode.as_str() {
+                "unset" => assert_eq!(
+                    parse(&[]).config,
+                    PathBuf::from("/etc/swaywardgreet/config.kdl")
+                ),
+                "set" => {
+                    assert_eq!(parse(&[]).config, PathBuf::from("/tmp/env.kdl"));
+                    assert_eq!(
+                        parse(&["-c", "/tmp/x.kdl"]).config,
+                        PathBuf::from("/tmp/x.kdl")
+                    );
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for (mode, env_val) in [("unset", None), ("set", Some("/tmp/env.kdl"))] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "cli::tests::config_env_and_default",
+                "--test-threads=1",
+            ])
+            .env("SWAYWARDGREET_TEST_CLI_ENV_MODE", mode)
+            .env_remove("SWAYWARDGREET_CONFIG");
+            if let Some(v) = env_val {
+                cmd.env("SWAYWARDGREET_CONFIG", v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "subprocess mode={mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
     }
 
     #[test]
