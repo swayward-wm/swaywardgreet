@@ -1,6 +1,7 @@
 //! `greetd` IPC worker thread, auth state machine, and `--preview` mock backend.
 
 use std::env;
+use std::io::Write as _;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -13,7 +14,13 @@ use anyhow::{Context, Result};
 use greetd_ipc::codec::SyncCodec;
 use greetd_ipc::{AuthMessageType, ErrorType, Request, Response};
 use swayward_ui::secret::SecretBuf;
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
+
+/// Pre-sized capacity for a serialized `PostAuthMessageResponse` secret frame.
+/// `SecretBuf` holds at most 1024 bytes; worst-case JSON escaping (`\u00XX`) is 6x = 6144 bytes,
+/// plus ~54 bytes for the 4-byte length prefix and JSON envelope. 8192 bytes guarantees the
+/// `Zeroizing<Vec<u8>>` never reallocates.
+const SECRET_FRAME_CAPACITY: usize = 8192;
 
 /// Optional wakeup callback invoked whenever the worker emits a [`GreetdEvent`].
 ///
@@ -103,6 +110,12 @@ pub enum GreetdCommand {
     Shutdown,
 }
 
+/// Internal command wrapper tagged with the `cancel_gen` active when the command was enqueued.
+struct EnvelopedCommand {
+    gen: u64,
+    cmd: GreetdCommand,
+}
+
 /// Events emitted by the `greetd` worker thread to the main thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GreetdEvent {
@@ -135,7 +148,9 @@ struct SharedControl {
 
 struct ControlState {
     in_flight: bool,
-    cancel_requested: bool,
+    /// Monotonically incremented by every [`GreetdClient::cancel`] call. Sticky across
+    /// command queuing and multi-step PAM round trips so a cancel can never be raced past.
+    cancel_gen: u64,
     shutdown: bool,
     active_stream: Option<UnixStream>,
 }
@@ -145,7 +160,7 @@ impl SharedControl {
         Self {
             state: Mutex::new(ControlState {
                 in_flight: false,
-                cancel_requested: false,
+                cancel_gen: 0,
                 shutdown: false,
                 active_stream: None,
             }),
@@ -158,6 +173,13 @@ impl SharedControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .shutdown
+    }
+
+    fn cancel_gen(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_gen
     }
 
     /// Sleep for `duration`, returning `true` early if shutdown was requested.
@@ -177,7 +199,7 @@ impl SharedControl {
 /// Handle to the `greetd` IPC worker thread (or `--preview` mock worker).
 #[allow(dead_code)]
 pub struct GreetdClient {
-    cmd_tx: Sender<GreetdCommand>,
+    cmd_tx: Sender<EnvelopedCommand>,
     event_rx: Receiver<GreetdEvent>,
     control: Arc<SharedControl>,
     worker: Option<JoinHandle<()>>,
@@ -254,13 +276,17 @@ impl GreetdClient {
     }
 
     /// Send a command to the worker. [`GreetdCommand::Cancel`] is routed through [`Self::cancel`]
-    /// so in-flight requests are unblocked immediately.
+    /// so in-flight requests are unblocked immediately and sticky cancellation is recorded.
     pub fn send(&self, cmd: GreetdCommand) -> Result<(), SendError<GreetdCommand>> {
         if matches!(cmd, GreetdCommand::Cancel) {
             self.cancel();
             return Ok(());
         }
-        self.cmd_tx.send(cmd)
+        let guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        let gen = guard.cancel_gen;
+        let res = self.cmd_tx.send(EnvelopedCommand { gen, cmd });
+        drop(guard);
+        res.map_err(|SendError(env)| SendError(env.cmd))
     }
 
     /// Lazy-mode submit helper.
@@ -271,7 +297,7 @@ impl GreetdClient {
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     ) -> Result<(), SendError<GreetdCommand>> {
-        self.cmd_tx.send(GreetdCommand::Submit {
+        self.send(GreetdCommand::Submit {
             username,
             secret,
             session_cmd,
@@ -286,7 +312,7 @@ impl GreetdClient {
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     ) -> Result<(), SendError<GreetdCommand>> {
-        self.cmd_tx.send(GreetdCommand::StartEager {
+        self.send(GreetdCommand::StartEager {
             username,
             session_cmd,
             session_env,
@@ -300,7 +326,7 @@ impl GreetdClient {
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     ) -> Result<(), SendError<GreetdCommand>> {
-        self.cmd_tx.send(GreetdCommand::Answer {
+        self.send(GreetdCommand::Answer {
             response,
             session_cmd,
             session_env,
@@ -313,29 +339,33 @@ impl GreetdClient {
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     ) -> Result<(), SendError<GreetdCommand>> {
-        self.cmd_tx.send(GreetdCommand::SetSession {
+        self.send(GreetdCommand::SetSession {
             session_cmd,
             session_env,
         })
     }
 
-    /// Cancel an active or in-flight authentication request.
+    /// Cancel any pending, active, or in-flight authentication request.
     ///
-    /// If the worker is currently blocked in socket I/O, shuts down the socket fd so `read()`
-    /// returns immediately; otherwise queues a between-request `CancelSession`.
+    /// Unconditionally bumps the sticky `cancel_gen` under the control lock, shuts down any
+    /// active in-flight socket, wakes any condvar wait, and enqueues a `Cancel` command so the
+    /// worker observes the cancellation whether idle, waiting for a prompt, between PAM steps,
+    /// or blocked in `read()`.
     pub fn cancel(&self) {
         let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_gen += 1;
+        let gen = guard.cancel_gen;
         if guard.in_flight {
-            guard.cancel_requested = true;
             if let Some(ref stream) = guard.active_stream {
                 let _ = stream.shutdown(Shutdown::Both);
             }
-            drop(guard);
-            self.control.cv.notify_all();
-            return;
         }
+        let _ = self.cmd_tx.send(EnvelopedCommand {
+            gen,
+            cmd: GreetdCommand::Cancel,
+        });
         drop(guard);
-        let _ = self.cmd_tx.send(GreetdCommand::Cancel);
+        self.control.cv.notify_all();
     }
 
     /// Non-blocking poll for the next [`GreetdEvent`].
@@ -362,13 +392,51 @@ impl Drop for GreetdClient {
             if let Some(ref stream) = guard.active_stream {
                 let _ = stream.shutdown(Shutdown::Both);
             }
+            let gen = guard.cancel_gen;
+            let _ = self.cmd_tx.send(EnvelopedCommand {
+                gen,
+                cmd: GreetdCommand::Shutdown,
+            });
         }
         self.control.cv.notify_all();
-        let _ = self.cmd_tx.send(GreetdCommand::Shutdown);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
     }
+}
+
+/// Serialize `Request::PostAuthMessageResponse { response: Some(secret) }` directly into a
+/// pre-sized `Zeroizing<Vec<u8>>` wire frame (`[u32 native-endian len][JSON]`) without creating
+/// any un-zeroized intermediate `String` or `serde_json::to_vec` heap allocation.
+fn encode_secret_response_frame(secret: &SecretBuf) -> Zeroizing<Vec<u8>> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(SECRET_FRAME_CAPACITY));
+    // Placeholder for the 4-byte native-endian length prefix.
+    frame.extend_from_slice(&[0u8; 4]);
+    frame.extend_from_slice(br#"{"type":"post_auth_message_response","response":""#);
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in secret.as_str().as_bytes() {
+        match b {
+            b'"' => frame.extend_from_slice(br#"\""#),
+            b'\\' => frame.extend_from_slice(br#"\\"#),
+            0x08 => frame.extend_from_slice(br"\b"),
+            0x0c => frame.extend_from_slice(br"\f"),
+            b'\n' => frame.extend_from_slice(br"\n"),
+            b'\r' => frame.extend_from_slice(br"\r"),
+            b'\t' => frame.extend_from_slice(br"\t"),
+            0x00..=0x1f => {
+                frame.extend_from_slice(br"\u00");
+                frame.push(HEX[(b >> 4) as usize]);
+                frame.push(HEX[(b & 0x0f) as usize]);
+            }
+            _ => frame.push(b),
+        }
+    }
+
+    frame.extend_from_slice(br#""}"#);
+    let body_len = u32::try_from(frame.len() - 4).expect("secret frame exceeds u32::MAX");
+    frame[..4].copy_from_slice(&body_len.to_ne_bytes());
+    frame
 }
 
 /// Active session metadata while the worker is waiting for user input after an `AuthMessage`.
@@ -385,7 +453,8 @@ enum WorkerState {
 
 enum RoundTrip {
     Response(Response),
-    Cancelled,
+    /// Cancelled at generation `u64` (or worker shutdown).
+    Cancelled(u64),
     IoError(String),
     Fatal,
 }
@@ -396,15 +465,27 @@ fn clear_secret(slot: &mut Option<SecretBuf>) {
     }
 }
 
+fn zeroize_command(cmd: GreetdCommand) {
+    match cmd {
+        GreetdCommand::Submit { mut secret, .. } => secret.clear(),
+        GreetdCommand::Answer {
+            response: AuthResponse::Secret(mut secret),
+            ..
+        } => secret.clear(),
+        _ => {}
+    }
+}
+
 struct IpcWorker {
     socket_path: PathBuf,
     policy: ReconnectPolicy,
-    cmd_rx: Receiver<GreetdCommand>,
+    cmd_rx: Receiver<EnvelopedCommand>,
     event_tx: Sender<GreetdEvent>,
     wake: Option<WakeCallback>,
     control: Arc<SharedControl>,
     stream: Option<UnixStream>,
     state: WorkerState,
+    handled_cancel_gen: u64,
     stopped: bool,
 }
 
@@ -412,7 +493,7 @@ impl IpcWorker {
     fn new(
         socket_path: PathBuf,
         policy: ReconnectPolicy,
-        cmd_rx: Receiver<GreetdCommand>,
+        cmd_rx: Receiver<EnvelopedCommand>,
         event_tx: Sender<GreetdEvent>,
         wake: Option<WakeCallback>,
         control: Arc<SharedControl>,
@@ -426,6 +507,7 @@ impl IpcWorker {
             control,
             stream: None,
             state: WorkerState::Idle,
+            handled_cancel_gen: 0,
             stopped: false,
         }
     }
@@ -437,20 +519,53 @@ impl IpcWorker {
         }
     }
 
+    fn cancel_since(&self, cmd_gen: u64) -> Option<u64> {
+        let current = self.control.cancel_gen();
+        (current > cmd_gen).then_some(current)
+    }
+
     fn run(&mut self) {
         if !self.reconnect() {
             return;
         }
 
         while !self.stopped {
-            let Ok(cmd) = self.cmd_rx.recv() else {
+            let Ok(EnvelopedCommand { gen, cmd }) = self.cmd_rx.recv() else {
                 break;
             };
             if self.control.is_shutdown() {
+                zeroize_command(cmd);
                 break;
             }
+            if matches!(cmd, GreetdCommand::Shutdown) {
+                break;
+            }
+
+            // Handle explicit Cancel command, deduplicating against cancels already observed
+            // in-flight or between PAM steps.
+            if matches!(cmd, GreetdCommand::Cancel) {
+                if gen <= self.handled_cancel_gen {
+                    continue;
+                }
+                let latest = self.control.cancel_gen().max(gen);
+                self.handled_cancel_gen = latest;
+                if matches!(self.state, WorkerState::WaitingForPrompt(_)) {
+                    self.cancel_between_requests(latest, true);
+                } else {
+                    self.emit(GreetdEvent::Cancelled);
+                }
+                continue;
+            }
+
+            // Drop any non-cancel command superseded by a newer `cancel()` before we even
+            // start executing it. The queued `Cancel` command will emit the single `Cancelled`.
+            if self.control.cancel_gen() > gen {
+                zeroize_command(cmd);
+                continue;
+            }
+
             match cmd {
-                GreetdCommand::Shutdown => break,
+                GreetdCommand::Shutdown | GreetdCommand::Cancel => unreachable!(),
                 GreetdCommand::Submit {
                     username,
                     mut secret,
@@ -458,17 +573,22 @@ impl IpcWorker {
                     session_env,
                 } => {
                     if matches!(self.state, WorkerState::WaitingForPrompt(_))
-                        && !self.cancel_between_requests(false)
+                        && !self.cancel_between_requests(gen, false)
                     {
                         secret.clear();
                         break;
                     }
+                    if let Some(cgen) = self.cancel_since(gen) {
+                        secret.clear();
+                        self.handle_cancel(cgen);
+                        continue;
+                    }
                     let ctx = SessionContext {
-                        username: username.clone(),
+                        username,
                         session_cmd,
                         session_env,
                     };
-                    self.start_session_flow(ctx, Some(secret));
+                    self.start_session_flow(gen, ctx, Some(secret));
                 }
                 GreetdCommand::StartEager {
                     username,
@@ -476,16 +596,20 @@ impl IpcWorker {
                     session_env,
                 } => {
                     if matches!(self.state, WorkerState::WaitingForPrompt(_))
-                        && !self.cancel_between_requests(false)
+                        && !self.cancel_between_requests(gen, false)
                     {
                         break;
+                    }
+                    if let Some(cgen) = self.cancel_since(gen) {
+                        self.handle_cancel(cgen);
+                        continue;
                     }
                     let ctx = SessionContext {
                         username,
                         session_cmd,
                         session_env,
                     };
-                    self.start_session_flow(ctx, None);
+                    self.start_session_flow(gen, ctx, None);
                 }
                 GreetdCommand::Answer {
                     response,
@@ -497,7 +621,7 @@ impl IpcWorker {
                         WorkerState::WaitingForPrompt(mut ctx) => {
                             ctx.session_cmd = session_cmd;
                             ctx.session_env = session_env;
-                            self.handle_answer(ctx, response);
+                            self.handle_answer(gen, ctx, response);
                         }
                         WorkerState::Idle => {
                             if let AuthResponse::Secret(mut buf) = response {
@@ -516,27 +640,27 @@ impl IpcWorker {
                         ctx.session_env = session_env;
                     }
                 }
-                GreetdCommand::Cancel => {
-                    if matches!(self.state, WorkerState::WaitingForPrompt(_)) {
-                        self.cancel_between_requests(true);
-                    } else {
-                        self.emit(GreetdEvent::Cancelled);
-                    }
-                }
             }
         }
     }
 
-    fn start_session_flow(&mut self, ctx: SessionContext, mut pending_secret: Option<SecretBuf>) {
+    fn start_session_flow(
+        &mut self,
+        cmd_gen: u64,
+        ctx: SessionContext,
+        mut pending_secret: Option<SecretBuf>,
+    ) {
         let req = Request::CreateSession {
             username: ctx.username.clone(),
         };
         tracing::debug!(user = %ctx.username, "greetd: CreateSession");
-        match self.round_trip_plain(req) {
-            RoundTrip::Response(resp) => self.drive_pam_loop(ctx, &mut pending_secret, resp),
-            RoundTrip::Cancelled => {
+        match self.round_trip_plain(cmd_gen, req) {
+            RoundTrip::Response(resp) => {
+                self.drive_pam_loop(cmd_gen, ctx, &mut pending_secret, resp);
+            }
+            RoundTrip::Cancelled(cgen) => {
                 clear_secret(&mut pending_secret);
-                self.handle_in_flight_cancel();
+                self.handle_cancel(cgen);
             }
             RoundTrip::IoError(err) => {
                 clear_secret(&mut pending_secret);
@@ -549,24 +673,27 @@ impl IpcWorker {
         clear_secret(&mut pending_secret);
     }
 
-    fn handle_answer(&mut self, ctx: SessionContext, response: AuthResponse) {
+    fn handle_answer(&mut self, cmd_gen: u64, ctx: SessionContext, response: AuthResponse) {
         let rt = match response {
             AuthResponse::Secret(secret) => {
                 tracing::debug!("greetd: PostAuthMessageResponse (secret)");
-                self.round_trip_secret(secret)
+                self.round_trip_secret(cmd_gen, secret)
             }
             AuthResponse::Visible(text) => {
                 tracing::debug!("greetd: PostAuthMessageResponse (visible)");
-                self.round_trip_plain(Request::PostAuthMessageResponse {
-                    response: Some(text),
-                })
+                self.round_trip_plain(
+                    cmd_gen,
+                    Request::PostAuthMessageResponse {
+                        response: Some(text),
+                    },
+                )
             }
         };
 
         let mut no_pending: Option<SecretBuf> = None;
         match rt {
-            RoundTrip::Response(resp) => self.drive_pam_loop(ctx, &mut no_pending, resp),
-            RoundTrip::Cancelled => self.handle_in_flight_cancel(),
+            RoundTrip::Response(resp) => self.drive_pam_loop(cmd_gen, ctx, &mut no_pending, resp),
+            RoundTrip::Cancelled(cgen) => self.handle_cancel(cgen),
             RoundTrip::IoError(err) => self.handle_io_error(err),
             RoundTrip::Fatal => {}
         }
@@ -574,11 +701,18 @@ impl IpcWorker {
 
     fn drive_pam_loop(
         &mut self,
+        cmd_gen: u64,
         ctx: SessionContext,
         pending_secret: &mut Option<SecretBuf>,
         mut response: Response,
     ) {
         loop {
+            if let Some(cgen) = self.cancel_since(cmd_gen) {
+                clear_secret(pending_secret);
+                self.handle_cancel(cgen);
+                return;
+            }
+
             match response {
                 Response::AuthMessage {
                     auth_message_type: AuthMessageType::Secret,
@@ -586,10 +720,10 @@ impl IpcWorker {
                 } => {
                     if let Some(secret) = pending_secret.take() {
                         tracing::debug!("greetd: auto-answering Secret prompt");
-                        match self.round_trip_secret(secret) {
+                        match self.round_trip_secret(cmd_gen, secret) {
                             RoundTrip::Response(next) => response = next,
-                            RoundTrip::Cancelled => {
-                                self.handle_in_flight_cancel();
+                            RoundTrip::Cancelled(cgen) => {
+                                self.handle_cancel(cgen);
                                 return;
                             }
                             RoundTrip::IoError(err) => {
@@ -626,12 +760,14 @@ impl IpcWorker {
                 } => {
                     self.emit(GreetdEvent::Info(auth_message));
                     tracing::debug!("greetd: acking Info AuthMessage");
-                    match self.round_trip_plain(Request::PostAuthMessageResponse { response: None })
-                    {
+                    match self.round_trip_plain(
+                        cmd_gen,
+                        Request::PostAuthMessageResponse { response: None },
+                    ) {
                         RoundTrip::Response(next) => response = next,
-                        RoundTrip::Cancelled => {
+                        RoundTrip::Cancelled(cgen) => {
                             clear_secret(pending_secret);
-                            self.handle_in_flight_cancel();
+                            self.handle_cancel(cgen);
                             return;
                         }
                         RoundTrip::IoError(err) => {
@@ -652,11 +788,13 @@ impl IpcWorker {
                     clear_secret(pending_secret);
                     self.emit(GreetdEvent::ErrorBanner(auth_message));
                     tracing::debug!("greetd: acking Error AuthMessage");
-                    match self.round_trip_plain(Request::PostAuthMessageResponse { response: None })
-                    {
+                    match self.round_trip_plain(
+                        cmd_gen,
+                        Request::PostAuthMessageResponse { response: None },
+                    ) {
                         RoundTrip::Response(next) => response = next,
-                        RoundTrip::Cancelled => {
-                            self.handle_in_flight_cancel();
+                        RoundTrip::Cancelled(cgen) => {
+                            self.handle_cancel(cgen);
                             return;
                         }
                         RoundTrip::IoError(err) => {
@@ -668,6 +806,10 @@ impl IpcWorker {
                 }
                 Response::Success => {
                     clear_secret(pending_secret);
+                    if let Some(cgen) = self.cancel_since(cmd_gen) {
+                        self.handle_cancel(cgen);
+                        return;
+                    }
                     self.emit(GreetdEvent::AuthSucceeded {
                         username: ctx.username,
                     });
@@ -676,7 +818,7 @@ impl IpcWorker {
                         cmd: ctx.session_cmd,
                         env: ctx.session_env,
                     };
-                    match self.round_trip_plain(start_req) {
+                    match self.round_trip_plain(cmd_gen, start_req) {
                         RoundTrip::Response(Response::Success) => {
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::SessionStarted);
@@ -692,7 +834,7 @@ impl IpcWorker {
                                 "unexpected auth message in StartSession reply".to_owned(),
                             ));
                         }
-                        RoundTrip::Cancelled => self.handle_in_flight_cancel(),
+                        RoundTrip::Cancelled(cgen) => self.handle_cancel(cgen),
                         RoundTrip::IoError(err) => self.handle_io_error(err),
                         RoundTrip::Fatal => {}
                     }
@@ -723,10 +865,10 @@ impl IpcWorker {
 
     /// Cancel an open session between requests by sending `CancelSession`.
     /// Returns `false` if the worker encountered a fatal reconnect failure and must stop.
-    fn cancel_between_requests(&mut self, emit_event: bool) -> bool {
+    fn cancel_between_requests(&mut self, cmd_gen: u64, emit_event: bool) -> bool {
         self.state = WorkerState::Idle;
         tracing::debug!("greetd: CancelSession");
-        match self.round_trip_plain(Request::CancelSession) {
+        match self.round_trip_plain(cmd_gen, Request::CancelSession) {
             RoundTrip::Response(Response::Success) => {
                 if emit_event {
                     self.emit(GreetdEvent::Cancelled);
@@ -748,7 +890,9 @@ impl IpcWorker {
                 }
                 ok
             }
-            RoundTrip::Cancelled => {
+            RoundTrip::Cancelled(cgen) => {
+                self.handled_cancel_gen = self.handled_cancel_gen.max(cgen);
+                self.stream = None;
                 let ok = self.reconnect();
                 if ok && emit_event {
                     self.emit(GreetdEvent::Cancelled);
@@ -767,13 +911,15 @@ impl IpcWorker {
         }
     }
 
-    fn handle_in_flight_cancel(&mut self) {
+    fn handle_cancel(&mut self, cancel_gen: u64) {
         self.state = WorkerState::Idle;
         self.stream = None;
         if self.control.is_shutdown() {
             self.stopped = true;
             return;
         }
+        let latest = self.control.cancel_gen().max(cancel_gen);
+        self.handled_cancel_gen = self.handled_cancel_gen.max(latest);
         if self.reconnect() {
             self.emit(GreetdEvent::Cancelled);
         }
@@ -790,37 +936,33 @@ impl IpcWorker {
         let _ = self.reconnect();
     }
 
-    fn round_trip_plain(&mut self, req: Request) -> RoundTrip {
+    fn round_trip_plain(&mut self, cmd_gen: u64, req: Request) -> RoundTrip {
         if self.stream.is_none() && !self.reconnect() {
             return RoundTrip::Fatal;
         }
-        self.do_round_trip(|stream| req.write_to(stream))
+        self.do_round_trip(cmd_gen, |stream| req.write_to(stream))
     }
 
-    fn round_trip_secret(&mut self, mut secret: SecretBuf) -> RoundTrip {
+    fn round_trip_secret(&mut self, cmd_gen: u64, mut secret: SecretBuf) -> RoundTrip {
         if self.stream.is_none() && !self.reconnect() {
             secret.clear();
             return RoundTrip::Fatal;
         }
-        self.do_round_trip(|stream| {
-            let mut req = Request::PostAuthMessageResponse {
-                response: Some(secret.as_str().to_owned()),
-            };
-            let res = req.write_to(stream);
-            // Zeroize both the temporary String and the SecretBuf immediately after write,
-            // before blocking in read_from.
-            if let Request::PostAuthMessageResponse {
-                response: Some(ref mut s),
-            } = req
-            {
-                s.zeroize();
-            }
+        let res = self.do_round_trip(cmd_gen, |stream| {
+            let frame = encode_secret_response_frame(&secret);
             secret.clear();
-            res
-        })
+            let write_res = stream
+                .write_all(&frame)
+                .map_err(greetd_ipc::codec::Error::from);
+            // Explicitly drop (zeroizing the entire buffer) before blocking in read_from.
+            drop(frame);
+            write_res
+        });
+        secret.clear();
+        res
     }
 
-    fn do_round_trip<F>(&mut self, write_fn: F) -> RoundTrip
+    fn do_round_trip<F>(&mut self, cmd_gen: u64, write_fn: F) -> RoundTrip
     where
         F: FnOnce(&mut UnixStream) -> Result<(), greetd_ipc::codec::Error>,
     {
@@ -831,30 +973,33 @@ impl IpcWorker {
         {
             let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                return RoundTrip::Cancelled;
+                self.stopped = true;
+                return RoundTrip::Cancelled(guard.cancel_gen);
+            }
+            if guard.cancel_gen > cmd_gen {
+                return RoundTrip::Cancelled(guard.cancel_gen);
             }
             guard.in_flight = true;
-            guard.cancel_requested = false;
             guard.active_stream = stream.try_clone().ok();
         }
 
         let io_res = write_fn(stream).and_then(|()| Response::read_from(stream));
 
-        let (cancelled, shutdown) = {
+        let (cancel_gen, shutdown) = {
             let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_flight = false;
             guard.active_stream = None;
-            (std::mem::take(&mut guard.cancel_requested), guard.shutdown)
+            (guard.cancel_gen, guard.shutdown)
         };
 
         if shutdown {
             self.stream = None;
             self.stopped = true;
-            return RoundTrip::Cancelled;
+            return RoundTrip::Cancelled(cancel_gen);
         }
-        if cancelled {
+        if cancel_gen > cmd_gen {
             self.stream = None;
-            return RoundTrip::Cancelled;
+            return RoundTrip::Cancelled(cancel_gen);
         }
 
         match io_res {
@@ -925,17 +1070,18 @@ impl IpcWorker {
 
 struct MockWorker {
     config: MockGreetdConfig,
-    cmd_rx: Receiver<GreetdCommand>,
+    cmd_rx: Receiver<EnvelopedCommand>,
     event_tx: Sender<GreetdEvent>,
     wake: Option<WakeCallback>,
     control: Arc<SharedControl>,
     eager_user: Option<String>,
+    handled_cancel_gen: u64,
 }
 
 impl MockWorker {
     fn new(
         config: MockGreetdConfig,
-        cmd_rx: Receiver<GreetdCommand>,
+        cmd_rx: Receiver<EnvelopedCommand>,
         event_tx: Sender<GreetdEvent>,
         wake: Option<WakeCallback>,
         control: Arc<SharedControl>,
@@ -947,6 +1093,7 @@ impl MockWorker {
             wake,
             control,
             eager_user: None,
+            handled_cancel_gen: 0,
         }
     }
 
@@ -958,17 +1105,35 @@ impl MockWorker {
     }
 
     fn run(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.recv() {
+        while let Ok(EnvelopedCommand { gen, cmd }) = self.cmd_rx.recv() {
             if self.control.is_shutdown() {
+                zeroize_command(cmd);
                 break;
             }
+            if matches!(cmd, GreetdCommand::Shutdown) {
+                break;
+            }
+            if matches!(cmd, GreetdCommand::Cancel) {
+                if gen <= self.handled_cancel_gen {
+                    continue;
+                }
+                self.handled_cancel_gen = self.control.cancel_gen().max(gen);
+                self.eager_user = None;
+                self.emit(GreetdEvent::Cancelled);
+                continue;
+            }
+            if self.control.cancel_gen() > gen {
+                zeroize_command(cmd);
+                continue;
+            }
+
             match cmd {
-                GreetdCommand::Shutdown => break,
+                GreetdCommand::Shutdown | GreetdCommand::Cancel => unreachable!(),
                 GreetdCommand::Submit {
                     username, secret, ..
                 } => {
                     self.eager_user = None;
-                    self.verify(username, secret);
+                    self.verify(gen, username, secret);
                 }
                 GreetdCommand::StartEager { username, .. } => {
                     self.eager_user = Some(username);
@@ -985,24 +1150,20 @@ impl MockWorker {
                         continue;
                     };
                     match response {
-                        AuthResponse::Secret(secret) => self.verify(username, secret),
+                        AuthResponse::Secret(secret) => self.verify(gen, username, secret),
                         AuthResponse::Visible(text) => {
                             let mut buf = SecretBuf::new();
                             buf.push_str(&text);
-                            self.verify(username, buf);
+                            self.verify(gen, username, buf);
                         }
                     }
                 }
                 GreetdCommand::SetSession { .. } => {}
-                GreetdCommand::Cancel => {
-                    self.eager_user = None;
-                    self.emit(GreetdEvent::Cancelled);
-                }
             }
         }
     }
 
-    fn verify(&mut self, username: String, mut secret: SecretBuf) {
+    fn verify(&mut self, cmd_gen: u64, username: String, mut secret: SecretBuf) {
         let accepted = !secret.is_empty() && secret.as_str() != self.config.fail_password;
         secret.clear();
 
@@ -1011,24 +1172,37 @@ impl MockWorker {
             if guard.shutdown {
                 return;
             }
+            if guard.cancel_gen > cmd_gen {
+                self.handled_cancel_gen = self.handled_cancel_gen.max(guard.cancel_gen);
+                drop(guard);
+                self.emit(GreetdEvent::Cancelled);
+                return;
+            }
             guard.in_flight = true;
-            guard.cancel_requested = false;
             let (mut guard, _) = self
                 .control
                 .cv
                 .wait_timeout_while(guard, self.config.delay, |s| {
-                    !s.shutdown && !s.cancel_requested
+                    !s.shutdown && s.cancel_gen == cmd_gen
                 })
                 .unwrap_or_else(|e| e.into_inner());
             guard.in_flight = false;
-            let cancelled = std::mem::take(&mut guard.cancel_requested);
+            let cancel_gen = guard.cancel_gen;
             let shutdown = guard.shutdown;
             drop(guard);
 
             if shutdown {
                 return;
             }
-            if cancelled {
+            if cancel_gen > cmd_gen {
+                self.handled_cancel_gen = self.handled_cancel_gen.max(cancel_gen);
+                self.emit(GreetdEvent::Cancelled);
+                return;
+            }
+        } else {
+            let cancel_gen = self.control.cancel_gen();
+            if cancel_gen > cmd_gen {
+                self.handled_cancel_gen = self.handled_cancel_gen.max(cancel_gen);
                 self.emit(GreetdEvent::Cancelled);
                 return;
             }
@@ -1046,8 +1220,9 @@ impl MockWorker {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Cursor;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Barrier;
 
     use super::*;
@@ -1086,6 +1261,45 @@ mod tests {
     {
         let listener = UnixListener::bind(path).expect("bind mock greetd socket");
         thread::spawn(move || handler(listener))
+    }
+
+    #[test]
+    fn secret_frame_serialization_matches_greetd_ipc_wire_format() {
+        let samples = [
+            "",
+            "hunter2",
+            r#"p@ss"with\quotes\and/slashes"#,
+            "line1\nline2\r\ttab\x08\x0c\x01\x1f",
+            "unicode-é-日本語-🦀",
+        ];
+
+        for sample in samples {
+            let s = secret(sample);
+            let custom_frame = encode_secret_response_frame(&s);
+            assert_eq!(
+                custom_frame.capacity(),
+                SECRET_FRAME_CAPACITY,
+                "secret frame must never reallocate"
+            );
+
+            // Compare byte-for-byte against greetd_ipc::Request::write_to.
+            let mut reference_frame = Vec::new();
+            Request::PostAuthMessageResponse {
+                response: Some(sample.to_owned()),
+            }
+            .write_to(&mut reference_frame)
+            .unwrap();
+            assert_eq!(&*custom_frame, &reference_frame);
+
+            // Verify greetd_ipc::Request::read_from decodes it cleanly.
+            let mut cursor = Cursor::new(&custom_frame[..]);
+            match Request::read_from(&mut cursor).unwrap() {
+                Request::PostAuthMessageResponse { response } => {
+                    assert_eq!(response.as_deref(), Some(sample));
+                }
+                other => panic!("unexpected decoded request: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1155,7 +1369,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1226,7 +1440,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1331,7 +1545,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1436,7 +1650,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1529,7 +1743,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1608,7 +1822,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1654,7 +1868,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1724,7 +1938,85 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn back_to_back_submit_and_cancel_never_starts_session_and_emits_single_cancelled() {
+        let sock = temp_sock_path("submit-cancel-race");
+        let start_session_seen = Arc::new(AtomicBool::new(false));
+        let server_flag = Arc::clone(&start_session_seen);
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            while !server_done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        while !server_done.load(Ordering::SeqCst) {
+                            match Request::read_from(&mut stream) {
+                                Ok(Request::CreateSession { .. }) => {
+                                    // Slow reply to widen any TOCTOU window if cancel wasn't
+                                    // sticky.
+                                    thread::sleep(Duration::from_millis(30));
+                                    let _ = Response::Success.write_to(&mut stream);
+                                }
+                                Ok(Request::StartSession { .. }) => {
+                                    server_flag.store(true, Ordering::SeqCst);
+                                    let _ = Response::Success.write_to(&mut stream);
+                                }
+                                Ok(Request::CancelSession)
+                                | Ok(Request::PostAuthMessageResponse { .. }) => {
+                                    let _ = Response::Success.write_to(&mut stream);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        // Submit and immediately cancel back-to-back before the worker can finish (or even
+        // start) the round trip.
+        client
+            .submit(
+                "racer".into(),
+                secret("pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        client.cancel();
+
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Cancelled
+        );
+        // Must NOT emit a second Cancelled, AuthSucceeded, or SessionStarted!
+        assert_eq!(
+            client.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(
+            !start_session_seen.load(Ordering::SeqCst),
+            "StartSession must never be sent after cancel()"
+        );
+
+        done.store(true, Ordering::SeqCst);
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1783,7 +2075,7 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
