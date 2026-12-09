@@ -26,6 +26,7 @@ fn quote(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            c if c.is_control() => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => o.push(c),
         }
     }
@@ -33,22 +34,12 @@ fn quote(s: &str) -> String {
     o
 }
 
-fn unquote(s: &str) -> Option<String> {
-    let s = s.trim().strip_prefix('"')?;
-    let mut out = String::new();
-    let mut it = s.chars();
-    loop {
-        match it.next()? {
-            '"' => return Some(out),
-            '\\' => out.push(match it.next()? {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                c => c,
-            }),
-            c => out.push(c),
-        }
-    }
+#[derive(knuffel::Decode, Default)]
+struct Doc {
+    #[knuffel(child, unwrap(argument))]
+    last_user: Option<String>,
+    #[knuffel(child, unwrap(argument))]
+    last_session: Option<String>,
 }
 
 impl PersistedState {
@@ -63,26 +54,27 @@ impl PersistedState {
         s
     }
 
+    /// Parse; malformed documents yield the default (logged).
     pub fn from_kdl(text: &str) -> Self {
-        let mut st = Self::default();
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(v) = line.strip_prefix("last-user ") {
-                st.last_user = unquote(v).filter(|s| !s.is_empty());
-            } else if let Some(v) = line.strip_prefix("last-session ") {
-                st.last_session = unquote(v).filter(|s| !s.is_empty());
+        match knuffel::parse::<Doc>(FILE_NAME, text) {
+            Ok(d) => Self {
+                last_user: d.last_user.filter(|s| !s.is_empty()),
+                last_session: d.last_session.filter(|s| !s.is_empty()),
+            },
+            Err(e) => {
+                tracing::warn!("ignoring malformed {FILE_NAME}: {}", miette::Report::new(e));
+                Self::default()
             }
         }
-        st
     }
 }
 
 /// Load state; missing or unreadable file yields the default.
 pub fn load(state_dir: &Path) -> PersistedState {
-    match fs::read_to_string(state_dir.join(FILE_NAME)) {
-        Ok(t) => PersistedState::from_kdl(&t),
-        Err(e) => {
-            tracing::debug!("no state loaded from {}: {e}", state_dir.display());
+    match crate::fsutil::read_regular_to_string(&state_dir.join(FILE_NAME)) {
+        Some(t) => PersistedState::from_kdl(&t),
+        None => {
+            tracing::debug!("no state loaded from {}", state_dir.display());
             PersistedState::default()
         }
     }
@@ -144,27 +136,27 @@ fn try_save(dir: &Path, state: &PersistedState) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("temp file exhausted")))
 }
 
-/// Resolve the initial user: persisted if still present, else config default
-/// if present, else first discovered. `None` if the list is empty.
+/// Resolve the initial user: configured default if present, else persisted
+/// `last-user` if present, else first discovered. `None` if the list is empty.
 pub fn resolve_user<'a>(
     default: Option<&str>,
     state: &PersistedState,
     users: &'a [UserEntry],
 ) -> Option<&'a UserEntry> {
-    [state.last_user.as_deref(), default]
+    [default, state.last_user.as_deref()]
         .into_iter()
         .flatten()
         .find_map(|n| users.iter().find(|u| u.username == n))
         .or_else(|| users.first())
 }
 
-/// Resolve the initial session by id with the same fallback order.
+/// Resolve the initial session by id with the same precedence.
 pub fn resolve_session<'a>(
     default: Option<&str>,
     state: &PersistedState,
     sessions: &'a [Session],
 ) -> Option<&'a Session> {
-    [state.last_session.as_deref(), default]
+    [default, state.last_session.as_deref()]
         .into_iter()
         .flatten()
         .find_map(|n| sessions.iter().find(|s| s.id == n))
@@ -220,10 +212,8 @@ mod tests {
         let k = st("a", "b.desktop").to_kdl();
         assert_eq!(k, "last-user \"a\"\nlast-session \"b.desktop\"\n");
         assert_eq!(
-            PersistedState::from_kdl("garbage\nlast-user \"x\"\n")
-                .last_user
-                .as_deref(),
-            Some("x")
+            PersistedState::from_kdl("last-user \"x\"\nunknown 1\n").last_user,
+            None // unknown nodes make the document invalid: fall back to default
         );
         assert_eq!(PersistedState::from_kdl(""), PersistedState::default());
     }
@@ -311,7 +301,34 @@ mod tests {
             resolve_session(Some("s2.desktop"), &st("a", "s1.desktop"), &sessions)
                 .unwrap()
                 .id,
-            "s1.desktop"
+            "s2.desktop"
         );
+    }
+
+    #[test]
+    fn kdl_parsed_with_knuffel() {
+        let t =
+            "/* block\ncomment */\nlast-user \"a\\\"b\"; last-session \"s\\u{41}.desktop\"\n// c\n";
+        let p = PersistedState::from_kdl(t);
+        assert_eq!(p.last_user.as_deref(), Some("a\"b"));
+        assert_eq!(p.last_session.as_deref(), Some("sA.desktop"));
+        // control chars survive a round trip
+        let s = st("a\u{1}b\nc", "x");
+        assert_eq!(PersistedState::from_kdl(&s.to_kdl()), s);
+        assert_eq!(
+            PersistedState::from_kdl("last-user {{{ broken"),
+            PersistedState::default()
+        );
+    }
+
+    #[test]
+    fn fifo_state_file_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp("fifo");
+        fs::create_dir_all(&d).unwrap();
+        let c = std::ffi::CString::new(d.join(FILE_NAME).as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(load(&d), PersistedState::default());
+        fs::remove_dir_all(d).unwrap();
     }
 }

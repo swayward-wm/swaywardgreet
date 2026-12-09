@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WAYLAND_DIRS: &[&str] = &["/usr/share/wayland-sessions"];
@@ -41,15 +40,16 @@ pub fn discover(dirs: &[PathBuf], custom: &[Session]) -> Vec<Session> {
             let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if seen.contains(id) {
+            // First sighting claims the id, even if hidden/invalid, so a
+            // higher-priority Hidden=true entry masks lower-priority dirs.
+            if !seen.insert(id.to_string()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Some(text) = crate::fsutil::read_regular_to_string(&path) else {
                 tracing::debug!("cannot read {}", path.display());
                 continue;
             };
             if let Some(s) = parse_desktop(id, &text) {
-                seen.insert(id.to_string());
                 out.push(s);
             }
         }
@@ -97,10 +97,7 @@ pub fn parse_desktop(id: &str, text: &str) -> Option<Session> {
             return None;
         }
     }
-    let cmd = tokenize_exec(&exec?);
-    if cmd.is_empty() {
-        return None;
-    }
+    let cmd = tokenize_exec(&exec?)?;
     let desktop_names = split_list(names.as_deref().unwrap_or(""));
     let mut env = vec!["XDG_SESSION_TYPE=wayland".to_string()];
     if let Some(first) = desktop_names.first() {
@@ -118,7 +115,8 @@ pub fn parse_desktop(id: &str, text: &str) -> Option<Session> {
     })
 }
 
-/// Split a `;`-separated list (with `\;` escapes), dropping empty segments.
+/// Split a `;`-separated list: `\;` is a literal semicolon, standard string
+/// escapes (`\s \n \t \r \\`) are decoded, empty segments dropped.
 fn split_list(v: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
@@ -126,7 +124,16 @@ fn split_list(v: &str) -> Vec<String> {
     while let Some(c) = it.next() {
         match c {
             '\\' => match it.next() {
-                Some(n) => cur.push(n),
+                Some(';') => cur.push(';'),
+                Some('s') => cur.push(' '),
+                Some('n') => cur.push('\n'),
+                Some('t') => cur.push('\t'),
+                Some('r') => cur.push('\r'),
+                Some('\\') => cur.push('\\'),
+                Some(o) => {
+                    cur.push('\\');
+                    cur.push(o);
+                }
                 None => cur.push('\\'),
             },
             ';' => out.push(std::mem::take(&mut cur)),
@@ -163,94 +170,81 @@ fn unescape_value(v: &str) -> String {
 }
 
 /// Tokenize an (already value-unescaped) `Exec` string and strip field codes.
-pub fn tokenize_exec(s: &str) -> Vec<String> {
+/// Returns `None` for malformed input: unterminated quote, unknown field code
+/// or empty `argv[0]`.
+pub fn tokenize_exec(s: &str) -> Option<Vec<String>> {
     let mut args: Vec<String> = vec![];
     let mut cur = String::new();
-    let mut active = false; // current token exists (even if empty quotes)
+    let mut active = false;
+    let mut only_codes = true; // token so far consists solely of field codes
     let mut quoted = false;
     let mut it = s.chars().peekable();
-    let mut push = |cur: &mut String, active: &mut bool| {
-        if *active {
-            args.push(std::mem::take(cur));
-            *active = false;
-        }
-    };
-    // Field-code stripping happens on unquoted-or-quoted text alike; track
-    // whether a token consisted solely of field codes to drop it.
-    let mut only_codes = true;
-    let mut tokens_meta: Vec<bool> = vec![];
     while let Some(c) = it.next() {
-        if quoted {
-            match c {
-                '"' => quoted = false,
-                '\\' => match it.peek().copied() {
-                    Some(n @ ('"' | '`' | '$' | '\\')) => {
-                        it.next();
-                        cur.push(n);
-                        only_codes = false;
-                    }
-                    _ => {
-                        cur.push('\\');
-                        only_codes = false;
-                    }
-                },
-                '%' => handle_percent(&mut it, &mut cur, &mut only_codes),
-                c => {
-                    cur.push(c);
-                    only_codes = false;
-                }
-            }
-            continue;
-        }
         match c {
             '"' => {
-                quoted = true;
+                quoted = !quoted;
                 active = true;
                 only_codes = false;
             }
-            ' ' | '\t' => {
-                if active {
-                    tokens_meta.push(only_codes && cur.is_empty());
+            '\\' if quoted => {
+                active = true;
+                only_codes = false;
+                match it.peek().copied() {
+                    Some(n @ ('"' | '`' | '$' | '\\')) => {
+                        it.next();
+                        cur.push(n);
+                    }
+                    _ => cur.push('\\'),
                 }
-                push(&mut cur, &mut active);
+            }
+            ' ' | '\t' if !quoted => {
+                if active && !(only_codes && cur.is_empty()) {
+                    args.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+                active = false;
                 only_codes = true;
             }
             '%' => {
                 active = true;
-                handle_percent(&mut it, &mut cur, &mut only_codes);
+                match it.next() {
+                    Some('%') => {
+                        cur.push('%');
+                        only_codes = false;
+                    }
+                    Some('f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k') => {}
+                    _ => return None,
+                }
             }
             c => {
                 active = true;
-                cur.push(c);
                 only_codes = false;
+                cur.push(c);
             }
         }
     }
-    if active {
-        tokens_meta.push(only_codes && cur.is_empty());
+    if quoted {
+        return None;
     }
-    push(&mut cur, &mut active);
-    args.into_iter()
-        .zip(tokens_meta)
-        .filter(|(_, drop)| !drop)
-        .map(|(a, _)| a)
-        .collect()
-}
-
-fn handle_percent(
-    it: &mut std::iter::Peekable<std::str::Chars>,
-    cur: &mut String,
-    only_codes: &mut bool,
-) {
-    // Any other code (f F u U i c k d D n N v m, unknown) is stripped.
-    if let Some('%') = it.next() {
-        cur.push('%');
-        *only_codes = false;
+    if active && !(only_codes && cur.is_empty()) {
+        args.push(cur);
     }
+    if args.first().is_none_or(|a| a.is_empty()) {
+        return None;
+    }
+    Some(args)
 }
 
 fn is_exec_file(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    if !fs::metadata(p).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path.
+    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
 fn try_exec_ok(t: &str) -> bool {
@@ -265,6 +259,10 @@ fn try_exec_ok(t: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn tok(s: &str) -> Vec<String> {
+        tokenize_exec(s).unwrap()
+    }
+
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }
@@ -272,30 +270,23 @@ mod tests {
     #[test]
     fn tokenizes_quotes_and_escapes() {
         assert_eq!(
-            tokenize_exec(r#"sh -c "echo \"hi\" \$HOME \\ \`x\`""#),
+            tok(r#"sh -c "echo \"hi\" \$HOME \\ \`x\`""#),
             v(&["sh", "-c", r#"echo "hi" $HOME \ `x`"#])
         );
         assert_eq!(
-            tokenize_exec(r#""/opt/my dir/app" a  b"#),
+            tok(r#""/opt/my dir/app" a  b"#),
             v(&["/opt/my dir/app", "a", "b"])
         );
-        assert_eq!(tokenize_exec(r#"a "" b"#), v(&["a", "", "b"]));
+        assert_eq!(tok(r#"a "" b"#), v(&["a", "", "b"]));
     }
 
     #[test]
     fn strips_field_codes() {
         for c in ["f", "F", "u", "U", "i", "c", "k"] {
-            assert_eq!(
-                tokenize_exec(&format!("app %{c} x")),
-                v(&["app", "x"]),
-                "%{c}"
-            );
+            assert_eq!(tok(&format!("app %{c} x")), v(&["app", "x"]), "%{c}");
         }
-        assert_eq!(
-            tokenize_exec("app 100%% --x=%f"),
-            v(&["app", "100%", "--x="])
-        );
-        assert_eq!(tokenize_exec("app %%"), v(&["app", "%"]));
+        assert_eq!(tok("app 100%% --x=%f"), v(&["app", "100%", "--x="]));
+        assert_eq!(tok("app %%"), v(&["app", "%"]));
     }
 
     const BASE: &str = "[Desktop Entry]\nName=Sway\nExec=sway %U\nDesktopNames=sway;wlroots;\n";
@@ -383,5 +374,88 @@ mod tests {
         assert_eq!(names, ["Bee", "Custom", "Zed"]);
         assert_eq!(got[2].cmd, v(&["z1"]));
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn malformed_exec_rejected() {
+        assert!(tokenize_exec("app %Z").is_none());
+        assert!(tokenize_exec("app %").is_none());
+        assert!(tokenize_exec(r#"app "unterminated"#).is_none());
+        assert!(tokenize_exec(r#""" arg"#).is_none());
+        assert!(tokenize_exec("%f app").is_some()); // codes stripped, app is argv0
+        assert!(tokenize_exec("%f").is_none());
+        assert!(tokenize_exec("").is_none());
+        assert!(parse_desktop("a", "[Desktop Entry]\nName=A\nExec=app %Z\n").is_none());
+        assert!(parse_desktop("a", "[Desktop Entry]\nName=A\nExec=\"x\n").is_none());
+    }
+
+    #[test]
+    fn try_exec_uses_real_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("sg-tryexec-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("bin");
+        fs::write(&f, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_exec_file(&f));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_exec_file(&f));
+        // exec bit set for another user only: mode bits say yes, access() says no
+        // (unless we are root, for whom access(X_OK) honours any x bit).
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o001)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!is_exec_file(&f));
+        }
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn desktop_names_escapes() {
+        let t = "[Desktop Entry]\nName=A\nExec=a\nDesktopNames=a\\;b;c\\sd;;e\\\\f;\n";
+        let s = parse_desktop("a", t).unwrap();
+        assert_eq!(s.desktop_names, v(&["a;b", "c d", "e\\f"]));
+        assert!(s
+            .env
+            .contains(&"XDG_CURRENT_DESKTOP=a;b:c d:e\\f".to_string()));
+    }
+
+    #[test]
+    fn hidden_high_priority_masks_lower_dirs() {
+        let base = std::env::temp_dir().join(format!("sg-mask-{}", std::process::id()));
+        let (d1, d2) = (base.join("1"), base.join("2"));
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(
+            d1.join("x.desktop"),
+            "[Desktop Entry]\nName=X\nExec=x\nHidden=true\n",
+        )
+        .unwrap();
+        fs::write(d2.join("x.desktop"), "[Desktop Entry]\nName=X\nExec=x\n").unwrap();
+        fs::write(d2.join("y.desktop"), "[Desktop Entry]\nName=Y\nExec=y\n").unwrap();
+        let got = discover(&[d1, d2], &[]);
+        assert_eq!(
+            got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["y.desktop"]
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn fifo_desktop_does_not_block_and_symlink_works() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = std::env::temp_dir().join(format!("sg-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let c = std::ffi::CString::new(d.join("f.desktop").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        fs::write(d.join("real"), "[Desktop Entry]\nName=R\nExec=r\n").unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("r.desktop")).unwrap();
+        let got = discover(std::slice::from_ref(&d), &[]);
+        assert_eq!(
+            got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["r.desktop"]
+        );
+        fs::remove_dir_all(d).unwrap();
     }
 }

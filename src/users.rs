@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const DEFAULT_UID_RANGE: (u32, u32) = (1000, 60000);
@@ -9,6 +10,34 @@ const LOGIN_DEFS: &str = "/etc/login.defs";
 
 /// Serialises the process-global `getpwent` iterator.
 static PW_LOCK: Mutex<()> = Mutex::new(());
+/// Number of completed `endpwent` teardowns (observable by tests).
+static PW_ENDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Calls `setpwent` on creation and `endpwent` on drop (also on unwind).
+struct PwGuard;
+
+impl PwGuard {
+    fn new() -> Self {
+        // SAFETY: only called while PW_LOCK is held.
+        unsafe { libc::setpwent() };
+        PwGuard
+    }
+}
+
+impl Drop for PwGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard is dropped before PW_LOCK is released.
+        unsafe { libc::endpwent() };
+        PW_ENDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Run `f` holding the NSS iteration lock with a teardown guard.
+fn with_pw_iteration<R>(f: impl FnOnce() -> R) -> R {
+    let _lock = PW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = PwGuard::new(); // declared after the lock: dropped first
+    f()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserEntry {
@@ -70,38 +99,37 @@ pub fn filter_users(
 
 /// Enumerate every NSS account (unfiltered).
 pub fn enumerate_all() -> Vec<UserEntry> {
-    let _guard = PW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = vec![];
-    // SAFETY: access to the passwd iterator is serialised by PW_LOCK; every
-    // string is copied before the next getpwent call invalidates the buffer.
-    unsafe {
-        libc::setpwent();
-        loop {
-            let p = libc::getpwent();
-            if p.is_null() {
-                break;
-            }
-            let p = &*p;
-            let s = |c: *const libc::c_char| {
-                if c.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(c).to_string_lossy().into_owned()
+    with_pw_iteration(|| {
+        let mut out = vec![];
+        // SAFETY: access to the passwd iterator is serialised by PW_LOCK; every
+        // string is copied before the next getpwent call invalidates the buffer.
+        unsafe {
+            loop {
+                let p = libc::getpwent();
+                if p.is_null() {
+                    break;
                 }
-            };
-            let username = s(p.pw_name);
-            let display_name = display_name_from_gecos(&s(p.pw_gecos), &username);
-            out.push(UserEntry {
-                username,
-                display_name,
-                uid: p.pw_uid,
-                home: PathBuf::from(s(p.pw_dir)),
-                shell: PathBuf::from(s(p.pw_shell)),
-            });
+                let p = &*p;
+                let s = |c: *const libc::c_char| {
+                    if c.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(c).to_string_lossy().into_owned()
+                    }
+                };
+                let username = s(p.pw_name);
+                let display_name = display_name_from_gecos(&s(p.pw_gecos), &username);
+                out.push(UserEntry {
+                    username,
+                    display_name,
+                    uid: p.pw_uid,
+                    home: PathBuf::from(s(p.pw_dir)),
+                    shell: PathBuf::from(s(p.pw_shell)),
+                });
+            }
         }
-        libc::endpwent();
-    }
-    out
+        out
+    })
 }
 
 /// Discover login users using `/etc/login.defs` UID bounds.
@@ -178,5 +206,15 @@ mod tests {
         let hs: Vec<_> = (0..4).map(|_| std::thread::spawn(enumerate_all)).collect();
         let r: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
         assert!(r.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn endpwent_runs_on_unwind() {
+        let before = PW_ENDS.load(Ordering::SeqCst);
+        let r = std::panic::catch_unwind(|| with_pw_iteration(|| panic!("boom")));
+        assert!(r.is_err());
+        assert!(PW_ENDS.load(Ordering::SeqCst) > before);
+        // lock is usable again afterwards
+        let _ = enumerate_all();
     }
 }
