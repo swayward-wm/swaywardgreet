@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# The local and CI gate for swaywardgreet. Run inside `nix develop`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode=${1:---both}
+if [ "$#" -gt 1 ]; then
+    echo "usage: contrib/gate [--fast|--slow|--both] (default: --both)" >&2
+    exit 2
+fi
+case "$mode" in
+    --fast|--slow|--both) ;;
+    *) echo "usage: contrib/gate [--fast|--slow|--both] (default: --both)" >&2; exit 2 ;;
+esac
+
+# Never inherit a target shared with another workspace.
+export CARGO_TARGET_DIR="$PWD/target"
+bin="$CARGO_TARGET_DIR/debug/swaywardgreet"
+
+step() {
+    local name=$1
+    shift
+    echo "gate: $name"
+    local start end rc=0
+    start=$(date +%s%N)
+    if "$@"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    end=$(date +%s%N)
+    printf "gate timing: %s %d ms (exit %d)\n" "$name" "$(( (end - start) / 1000000 ))" "$rc"
+    return "$rc"
+}
+
+check_completions() {
+    local shell=$1
+    # completions must not read the config: they have to work with a broken one.
+    SWAYWARDGREET_CONFIG=<(echo "garbage {") "$bin" completions "$shell" > /dev/null
+}
+
+check_man() {
+    scdoc < docs/swaywardgreet.1.scd > /dev/null
+}
+
+check_validate_examples() {
+    "$bin" validate -c examples/config.kdl
+    "$bin" validate -c examples/shared-look.kdl
+}
+
+check_sessions() {
+    "$bin" sessions -c examples/config.kdl > /dev/null
+}
+
+check_nix_eval() {
+    nix eval --raw .#packages.x86_64-linux.default.name
+    echo
+}
+
+if [ "$mode" != --slow ]; then
+    step fmt cargo fmt --check
+    step clippy cargo clippy --all-targets -- -D warnings
+    step test cargo test
+    step build cargo build
+    step validate-examples check_validate_examples
+    step sessions check_sessions
+    step completions-bash check_completions bash
+    step completions-zsh check_completions zsh
+    step man check_man
+    step shellcheck shellcheck contrib/swaywardgreet-session contrib/gate
+    if command -v swayward >/dev/null 2>&1; then
+        step swayward-validate swayward validate -c examples/swayward.kdl
+    else
+        echo "gate: swayward-validate skipped (swayward not in PATH)"
+    fi
+    if command -v nix >/dev/null 2>&1; then
+        step nix-eval check_nix_eval
+    else
+        echo "gate: nix-eval skipped (nix not in PATH)"
+    fi
+fi
+
+if [ "$mode" != --fast ]; then
+    # Allow --slow to work standalone; warm after --fast.
+    step build-e2e cargo build
+    step e2e-pytest env -u PYTEST_ADDOPTS timeout 5m python3 -m pytest tests/e2e --timeout 60 --swaywardgreet "$bin"
+fi
+
+echo "gate: $mode ok"

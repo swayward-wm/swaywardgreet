@@ -125,16 +125,26 @@
               pkgs.clippy
               rustfmt'
               pkgs.git
-              pkgs.python3
+              (pkgs.python3.withPackages (ps: [
+                ps.pytest
+                ps.pytest-timeout
+              ]))
               pkgs.zsh
               pkgs.scdoc
               pkgs.shellcheck
               pkgs.sway
+              pkgs.wtype
+              pkgs.mesa
             ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = swaywardgreet.buildInputs;
-            # Append to this variable; replacing it breaks dlopen() library discovery.
-            env.RUSTFLAGS = swaywardgreet.RUSTFLAGS;
+            # Append to RUSTFLAGS; replacing it breaks dlopen() library discovery.
+            env = {
+              RUSTFLAGS = swaywardgreet.RUSTFLAGS;
+              # Match libglvnd's glibc inside nix develop so headless EGL/GLES2 works out of the box.
+              __EGL_VENDOR_LIBRARY_DIRS = "${pkgs.mesa}/share/glvnd/egl_vendor.d";
+              LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
+            };
           };
         }
       );
