@@ -38,6 +38,7 @@ use smithay_client_toolkit::shell::xdg::window::{
 };
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::WaylandSurface as _;
+use smithay_client_toolkit::shm::slot::{Buffer as ShmBuffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use swayward_ui::animation::{Animation, Clock};
@@ -336,6 +337,47 @@ fn cursor_kind_to_icon(kind: CursorKind) -> CursorIcon {
     }
 }
 
+/// Built-in 16x16 ARGB8888 arrow cursor (hotspot `(1, 1)`) used as a last-resort fallback when
+/// neither `wp-cursor-shape-v1` nor any system xcursor theme is available.
+const FALLBACK_CURSOR_SIZE: i32 = 16;
+
+fn render_fallback_arrow_argb8888(
+) -> [u8; (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE * 4) as usize] {
+    #[rustfmt::skip]
+    const BITMAP: [&[u8; 16]; 16] = [
+        b"................",
+        b".##.............",
+        b".#*#............",
+        b".#**#...........",
+        b".#***#..........",
+        b".#****#.........",
+        b".#*****#........",
+        b".#******#.......",
+        b".#*******#......",
+        b".#********#.....",
+        b".#*****####.....",
+        b".#**#**#........",
+        b".#*#.#**#.......",
+        b".##..#**#.......",
+        b"......##........",
+        b"................",
+    ];
+    let mut buf = [0u8; (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE * 4) as usize];
+    for (y, row) in BITMAP.iter().enumerate() {
+        for (x, &ch) in row.iter().enumerate() {
+            let px: [u8; 4] = match ch {
+                // ARGB8888 little-endian: [B, G, R, A]
+                b'#' => [0x00, 0x00, 0x00, 0xff],
+                b'*' => [0xff, 0xff, 0xff, 0xff],
+                _ => [0x00, 0x00, 0x00, 0x00],
+            };
+            let idx = (y * FALLBACK_CURSOR_SIZE as usize + x) * 4;
+            buf[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    buf
+}
+
 /// Per-seat input devices and pointer tracking state.
 struct SeatInput {
     seat: wl_seat::WlSeat,
@@ -347,6 +389,7 @@ struct SeatInput {
     pointer_pos: (f64, f64),
     pointer_enter_serial: Option<u32>,
     last_cursor_kind: Option<CursorKind>,
+    fallback_cursor: Option<(SlotPool, ShmBuffer)>,
 }
 
 impl SeatInput {
@@ -365,6 +408,7 @@ impl SeatInput {
         self.pointer_surface = None;
         self.pointer_enter_serial = None;
         self.last_cursor_kind = None;
+        self.fallback_cursor = None;
         if let Some(pointer) = self.pointer.take() {
             pointer.release();
         }
@@ -1242,6 +1286,7 @@ impl App {
                 for i in 0..self.surfaces.len() {
                     self.reconfigure(i);
                 }
+                self.refresh_all_pointer_cursors();
             }
             Err(err) => {
                 let banner = err.banner();
@@ -1266,6 +1311,7 @@ impl App {
                     pointer_pos: (0.0, 0.0),
                     pointer_enter_serial: None,
                     last_cursor_kind: None,
+                    fallback_cursor: None,
                 });
                 self.inputs.len() - 1
             }
@@ -1388,6 +1434,23 @@ impl App {
         self.dispatch_ui_action(action);
     }
 
+    /// Re-apply cursor visibility / shape for every seat whose pointer is currently inside a
+    /// surface (e.g. after live config reload toggles `hide_cursor`).
+    fn refresh_all_pointer_cursors(&mut self) {
+        let active: Vec<(wl_pointer::WlPointer, wl_surface::WlSurface, (f64, f64))> = self
+            .inputs
+            .iter()
+            .filter_map(|i| {
+                let pointer = i.pointer.as_ref()?.wl_pointer().clone();
+                let surface = i.pointer_surface.clone()?;
+                Some((pointer, surface, i.pointer_pos))
+            })
+            .collect();
+        for (pointer, surface, pos) in active {
+            self.update_pointer_cursor(&pointer, &surface, pos, true);
+        }
+    }
+
     fn update_pointer_cursor(
         &mut self,
         pointer: &wl_pointer::WlPointer,
@@ -1405,6 +1468,7 @@ impl App {
             .unwrap_or(CursorKind::Default);
 
         let conn = self.conn.clone();
+        let shm = self.shm.as_ref();
         let Some(input) = self
             .inputs
             .iter_mut()
@@ -1417,6 +1481,8 @@ impl App {
         };
         if hide_cursor {
             if force {
+                input.last_cursor_kind = None;
+                input.fallback_cursor = None;
                 match input.pointer.as_ref() {
                     Some(PointerDevice::Themed(themed)) => {
                         let _ = themed.hide_cursor();
@@ -1436,7 +1502,35 @@ impl App {
         match input.pointer.as_ref() {
             Some(PointerDevice::Themed(themed)) => {
                 if let Err(err) = themed.set_cursor(&conn, cursor_kind_to_icon(kind)) {
-                    tracing::debug!("failed to set cursor: {err}");
+                    tracing::debug!("themed cursor unavailable ({err}); using built-in SHM arrow");
+                    if let Some(shm) = shm {
+                        let stride = FALLBACK_CURSOR_SIZE * 4;
+                        let bytes = render_fallback_arrow_argb8888();
+                        if let Ok(mut pool) = SlotPool::new(bytes.len(), shm) {
+                            if let Ok((buffer, canvas)) = pool.create_buffer(
+                                FALLBACK_CURSOR_SIZE,
+                                FALLBACK_CURSOR_SIZE,
+                                stride,
+                                wayland_client::protocol::wl_shm::Format::Argb8888,
+                            ) {
+                                canvas.copy_from_slice(&bytes);
+                                let cursor_surf = themed.surface();
+                                if buffer.attach_to(cursor_surf).is_ok() {
+                                    cursor_surf.damage_buffer(
+                                        0,
+                                        0,
+                                        FALLBACK_CURSOR_SIZE,
+                                        FALLBACK_CURSOR_SIZE,
+                                    );
+                                    cursor_surf.commit();
+                                    themed.pointer().set_cursor(serial, Some(cursor_surf), 1, 1);
+                                    input.fallback_cursor = Some((pool, buffer));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    input.fallback_cursor = None;
                 }
             }
             Some(PointerDevice::Plain {
@@ -2108,5 +2202,20 @@ mod tests {
             CursorIcon::Pointer
         );
         assert_eq!(cursor_kind_to_icon(CursorKind::Text), CursorIcon::Text);
+    }
+
+    #[test]
+    fn fallback_arrow_cursor_has_visible_pixels_and_hotspot() {
+        let bytes = render_fallback_arrow_argb8888();
+        let opaque = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] == 0xff)
+            .count();
+        assert!(opaque > 20, "fallback arrow must contain visible pixels");
+        // Hotspot (1, 1) is the opaque arrow tip.
+        let tip = (FALLBACK_CURSOR_SIZE as usize + 1) * 4;
+        assert_eq!(bytes[tip + 3], 0xff);
     }
 }
