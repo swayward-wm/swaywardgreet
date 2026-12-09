@@ -1,4 +1,5 @@
 mod cli;
+pub mod config;
 pub mod fsutil;
 pub mod power;
 pub mod sessions;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
     }
     init_logging(&cli);
     match &cli.command {
+        Some(Command::Validate) => return config::validate::run(&cli.config),
         Some(Command::Sessions) => {
             let dirs: Vec<_> = sessions::DEFAULT_WAYLAND_DIRS
                 .iter()
@@ -60,10 +62,7 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    let what = match &cli.command {
-        Some(Command::Validate) => "validate",
-        _ => "run",
-    };
+    let what = "run";
     tracing::error!("swaywardgreet {what}: not yet implemented");
     ExitCode::FAILURE
 }

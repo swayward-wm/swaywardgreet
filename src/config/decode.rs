@@ -1,0 +1,423 @@
+//! Root KDL decoder, using `swayward_ui::config::include` for `include`.
+//!
+//! Every node mutates the one [`Config`] held in the context, in file order (includes are
+//! decoded where they appear), so singleton sections merge field by field with later values
+//! winning and widgets append.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use knuffel::ast::SpannedNode;
+use knuffel::errors::DecodeError;
+use knuffel::traits::{DecodeScalar, ErrorSpan};
+use swayward_ui::config::copied::error::{ConfigIncludeError, ConfigParseResult};
+use swayward_ui::config::copied::utils::{expect_only_children, parse_arg_node, FloatOrInt};
+use swayward_ui::config::include::{decode_include, parse_with_includes};
+use swayward_ui::config::widgets::flag;
+
+use super::{Config, CustomSession, PowerActionKind, PowerPosition, SelectorStyle, Widget};
+
+type Ctx<S> = knuffel::decode::Context<S>;
+
+/// Internal root decoder; merges a KDL file into the [`Config`] held in the context.
+pub struct ConfigPart;
+
+impl<S: ErrorSpan> knuffel::DecodeChildren<S> for ConfigPart {
+    fn decode_children(nodes: &[SpannedNode<S>], ctx: &mut Ctx<S>) -> Result<Self, DecodeError<S>> {
+        let config = ctx.get::<Rc<RefCell<Config>>>().unwrap().clone();
+        let mut seen = HashSet::new();
+
+        for node in nodes {
+            let name = &**node.node_name;
+
+            // Widgets and includes repeat; settings sections appear once per file.
+            if matches!(
+                name,
+                "general"
+                    | "user"
+                    | "session"
+                    | "power"
+                    | "bindings"
+                    | "animations"
+                    | "user-selector"
+                    | "session-selector"
+            ) && !seen.insert(name)
+            {
+                ctx.emit_error(DecodeError::unexpected(
+                    &node.node_name,
+                    "node",
+                    format!("duplicate node `{name}`, single node expected"),
+                ));
+                continue;
+            }
+
+            match name {
+                "general" => decode_general(node, ctx, &config)?,
+                "user" => decode_user(node, ctx, &config)?,
+                "session" => decode_session(node, ctx, &config)?,
+                "custom-session" => {
+                    let s = decode_custom_session(node, ctx)?;
+                    config.borrow_mut().session.custom_sessions.push(s);
+                }
+                "power" => decode_power(node, ctx, &config)?,
+                "bindings" => decode_bindings(node, ctx, &config)?,
+                "animations" => {
+                    let mut cfg = config.borrow_mut();
+                    swayward_ui::config::decode_animations(node, ctx, &mut cfg.animations)?;
+                }
+                "user-selector" => {
+                    decode_selector(node, ctx, &mut config.borrow_mut().user_selector)?
+                }
+                "session-selector" => {
+                    decode_selector(node, ctx, &mut config.borrow_mut().session_selector)?
+                }
+                "background" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::Background(w));
+                }
+                "ring-indicator" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::RingIndicator(w));
+                }
+                "shape" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::Shape(w));
+                }
+                "label" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::Label(w));
+                }
+                "image" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::Image(w));
+                }
+                "input-field" => {
+                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    config.borrow_mut().widgets.push(Widget::InputField(w));
+                }
+                "include" => decode_include::<ConfigPart, Config, S>(node, ctx)?,
+                name => unexpected_name(node, name, ctx),
+            }
+        }
+
+        Ok(Self)
+    }
+}
+
+fn unexpected_name<S: ErrorSpan>(node: &SpannedNode<S>, name: &str, ctx: &mut Ctx<S>) {
+    ctx.emit_error(DecodeError::unexpected(
+        node,
+        "node",
+        format!("unexpected node `{}`", name.escape_default()),
+    ));
+}
+
+/// All arguments of `node` as `T`s; at least one.
+fn args<S: ErrorSpan, T: DecodeScalar<S>>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+) -> Result<Vec<T>, DecodeError<S>> {
+    if node.arguments.is_empty() {
+        return Err(DecodeError::missing(
+            node,
+            format!("`{}` needs at least one argument", &**node.node_name),
+        ));
+    }
+    for name in node.properties.keys() {
+        ctx.emit_error(DecodeError::unexpected(
+            name,
+            "property",
+            format!("unexpected property `{}`", name.escape_default()),
+        ));
+    }
+    for child in node.children() {
+        unexpected_name(child, &child.node_name, ctx);
+    }
+    node.arguments
+        .iter()
+        .map(|a| DecodeScalar::decode(a, ctx))
+        .collect()
+}
+
+fn decode_general<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    config: &RefCell<Config>,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    let mut config = config.borrow_mut();
+    let general = &mut config.general;
+    for child in node.children() {
+        match &**child.node_name {
+            "hide-cursor" => general.hide_cursor = flag(child, ctx)?,
+            "eager-session" => general.eager_session = flag(child, ctx)?,
+            "fail-timeout-ms" => {
+                general.fail_timeout_ms = parse_arg_node("fail-timeout-ms", child, ctx)?
+            }
+            "clear-input-after-ms" => {
+                let ms: u32 = parse_arg_node("clear-input-after-ms", child, ctx)?;
+                // A short timer empties the buffer while typing.
+                if ms < 1000 {
+                    ctx.emit_error(DecodeError::conversion(
+                        &child.arguments[0].literal,
+                        "must be at least 1000 ms, or the password clears while typing",
+                    ));
+                }
+                general.clear_input_after_ms = ms;
+            }
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    Ok(())
+}
+
+fn decode_user<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    config: &RefCell<Config>,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    let mut config = config.borrow_mut();
+    let user = &mut config.user;
+    for child in node.children() {
+        match &**child.node_name {
+            "default" => user.default = Some(parse_arg_node("default", child, ctx)?),
+            "remember-last" => user.remember_last = flag(child, ctx)?,
+            "show-users" => user.show_users = flag(child, ctx)?,
+            "allow-manual" => user.allow_manual = flag(child, ctx)?,
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    Ok(())
+}
+
+fn decode_session<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    config: &RefCell<Config>,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    let mut config = config.borrow_mut();
+    let session = &mut config.session;
+    for child in node.children() {
+        match &**child.node_name {
+            "default" => session.default = Some(parse_arg_node("default", child, ctx)?),
+            "remember-last" => session.remember_last = flag(child, ctx)?,
+            "wayland-dirs" => session.wayland_dirs = args::<_, PathBuf>(child, ctx)?,
+            "custom-session" => {
+                let s = decode_custom_session(child, ctx)?;
+                session.custom_sessions.push(s);
+            }
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    Ok(())
+}
+
+fn decode_custom_session<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+) -> Result<CustomSession, DecodeError<S>> {
+    let [id] = &node.arguments[..] else {
+        return Err(DecodeError::missing(
+            node,
+            "custom-session needs exactly one argument: its id",
+        ));
+    };
+    let id: String = DecodeScalar::decode(id, ctx)?;
+    let mut name = None;
+    let mut exec = Vec::new();
+    let mut desktop_names = Vec::new();
+    for child in node.children() {
+        match &**child.node_name {
+            "name" => name = Some(parse_arg_node("name", child, ctx)?),
+            "exec" => exec = args::<_, String>(child, ctx)?,
+            "desktop-names" => desktop_names = args::<_, String>(child, ctx)?,
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    if exec.is_empty() {
+        return Err(DecodeError::missing(node, "custom-session needs `exec`"));
+    }
+    Ok(CustomSession {
+        name: name.unwrap_or_else(|| id.clone()),
+        id,
+        exec,
+        desktop_names,
+    })
+}
+
+fn decode_power<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    config: &RefCell<Config>,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    let mut config = config.borrow_mut();
+    let power = &mut config.power;
+    for child in node.children() {
+        match &**child.node_name {
+            "position" => {
+                power.position = parse_arg_node::<_, PowerPosition>("position", child, ctx)?
+            }
+            "actions" => power.actions = args::<_, PowerActionKind>(child, ctx)?,
+            "confirm" => power.confirm = flag(child, ctx)?,
+            other => {
+                let Some(kind) = PowerActionKind::from_name(other) else {
+                    unexpected_name(child, other, ctx);
+                    continue;
+                };
+                expect_only_children(child, ctx);
+                let ov = power.overrides.entry(kind).or_default();
+                for c in child.children() {
+                    match &**c.node_name {
+                        // One argument is a command line split on whitespace; several are argv.
+                        // Never run through a shell.
+                        "command" => {
+                            let mut argv = args::<_, String>(c, ctx)?;
+                            if let [one] = &argv[..] {
+                                argv = one.split_whitespace().map(str::to_owned).collect();
+                            }
+                            if argv.is_empty() {
+                                ctx.emit_error(DecodeError::missing(c, "empty `command`"));
+                            }
+                            ov.command = Some(argv);
+                        }
+                        "confirm" => ov.confirm = Some(flag(c, ctx)?),
+                        o => unexpected_name(c, o, ctx),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_bindings<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    config: &RefCell<Config>,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    let mut config = config.borrow_mut();
+    let b = &mut config.bindings;
+    for child in node.children() {
+        match &**child.node_name {
+            "cycle-user" => b.cycle_user = parse_arg_node("cycle-user", child, ctx)?,
+            "cycle-session" => b.cycle_session = parse_arg_node("cycle-session", child, ctx)?,
+            "focus-power" => b.focus_power = parse_arg_node("focus-power", child, ctx)?,
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    Ok(())
+}
+
+fn decode_selector<S: ErrorSpan>(
+    node: &SpannedNode<S>,
+    ctx: &mut Ctx<S>,
+    style: &mut SelectorStyle,
+) -> Result<(), DecodeError<S>> {
+    expect_only_children(node, ctx);
+    for child in node.children() {
+        match &**child.node_name {
+            "position" => {
+                let [x, y] = &child.arguments[..] else {
+                    return Err(DecodeError::missing(child, "expected two values: x y"));
+                };
+                let x: FloatOrInt<-100000, 100000> = DecodeScalar::decode(x, ctx)?;
+                let y: FloatOrInt<-100000, 100000> = DecodeScalar::decode(y, ctx)?;
+                style.position = (x.0, y.0);
+            }
+            "halign" => style.halign = parse_arg_node("halign", child, ctx)?,
+            "valign" => style.valign = parse_arg_node("valign", child, ctx)?,
+            "font" => style.font = parse_arg_node("font", child, ctx)?,
+            "color" => style.color = knuffel::Decode::decode_node(child, ctx)?,
+            "background" => style.background = knuffel::Decode::decode_node(child, ctx)?,
+            "rounding" => {
+                style.rounding = parse_arg_node::<_, FloatOrInt<0, 1000>>("rounding", child, ctx)?.0
+            }
+            "padding" => {
+                style.padding = parse_arg_node::<_, FloatOrInt<0, 1000>>("padding", child, ctx)?.0
+            }
+            other => unexpected_name(child, other, ctx),
+        }
+    }
+    Ok(())
+}
+
+/// A config file starts from the defaults with **no widgets**: a file that defines none gets the
+/// default look, any widget replaces the default set entirely.
+///
+/// Also returns the warnings raised by [`sanitize`].
+pub fn parse(
+    path: &Path,
+    text: &str,
+) -> (ConfigParseResult<Config, ConfigIncludeError>, Vec<String>) {
+    let start = Config {
+        widgets: Vec::new(),
+        ..Config::default()
+    };
+    let res = parse_with_includes::<ConfigPart, Config>(path, text, start);
+    let mut warnings = Vec::new();
+    let config = res.config.map(|mut config| {
+        if config.widgets.is_empty() {
+            config.widgets = Config::default().widgets;
+        }
+        sanitize(&mut config, &mut warnings);
+        config
+    });
+    for w in &warnings {
+        tracing::warn!("{w}");
+    }
+    (
+        ConfigParseResult {
+            config,
+            includes: res.includes,
+        },
+        warnings,
+    )
+}
+
+/// Make `swaywardlock`-only features harmless instead of failing the load: the greeter has no
+/// screenshot and never runs a shell command from the config.
+fn sanitize(config: &mut Config, warnings: &mut Vec<String>) {
+    for widget in &mut config.widgets {
+        match widget {
+            Widget::Background(bg) => {
+                let literal = bg.path.as_deref().is_some_and(|p| {
+                    p.file_name().is_some_and(|n| n == "screenshot") && !p.exists()
+                });
+                if bg.screenshot || literal {
+                    warnings.push(
+                        "background: `screenshot` is not supported by swaywardgreet; \
+                         using the background color"
+                            .into(),
+                    );
+                    bg.screenshot = false;
+                    bg.path = None;
+                }
+                strip_reload_cmd(&mut bg.reload, "background", warnings);
+            }
+            Widget::Image(img) => strip_reload_cmd(&mut img.reload, "image", warnings),
+            Widget::Label(label) if label.text.starts_with("cmd[") => {
+                warnings.push(format!(
+                    "label: `cmd[...]` is never executed by swaywardgreet; rendering {:?} as empty",
+                    label.text
+                ));
+                label.text.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn strip_reload_cmd(reload: &mut swayward_ui::config::ReloadSpec, what: &str, w: &mut Vec<String>) {
+    if reload.cmd.take().is_some() {
+        reload.base = None;
+        w.push(format!(
+            "{what}: `reload-cmd` is never executed by swaywardgreet; ignored"
+        ));
+    }
+}
