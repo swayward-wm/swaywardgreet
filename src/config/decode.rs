@@ -74,7 +74,15 @@ impl<S: ErrorSpan> knuffel::DecodeChildren<S> for ConfigPart {
                     decode_selector(node, ctx, &mut config.borrow_mut().session_selector)?
                 }
                 "background" => {
-                    let w = knuffel::Decode::decode_node(node, ctx)?;
+                    // Inspect the declared literal: decoding resolves it against the file's
+                    // directory, after which `screenshot` is just another file name.
+                    let screenshot = path_literals(node).any(|p| p == "screenshot");
+                    note_tilde_paths(node);
+                    let mut w: swayward_ui::config::Background =
+                        knuffel::Decode::decode_node(node, ctx)?;
+                    if screenshot {
+                        w.screenshot = true;
+                    }
                     config.borrow_mut().widgets.push(Widget::Background(w));
                 }
                 "ring-indicator" => {
@@ -90,6 +98,7 @@ impl<S: ErrorSpan> knuffel::DecodeChildren<S> for ConfigPart {
                     config.borrow_mut().widgets.push(Widget::Label(w));
                 }
                 "image" => {
+                    note_tilde_paths(node);
                     let w = knuffel::Decode::decode_node(node, ctx)?;
                     config.borrow_mut().widgets.push(Widget::Image(w));
                 }
@@ -97,13 +106,46 @@ impl<S: ErrorSpan> knuffel::DecodeChildren<S> for ConfigPart {
                     let w = knuffel::Decode::decode_node(node, ctx)?;
                     config.borrow_mut().widgets.push(Widget::InputField(w));
                 }
-                "include" => decode_include::<ConfigPart, Config, S>(node, ctx)?,
+                "include" => {
+                    if let Some(knuffel::ast::Literal::String(p)) =
+                        node.arguments.first().map(|a| &*a.literal)
+                    {
+                        note_tilde(p);
+                    }
+                    decode_include::<ConfigPart, Config, S>(node, ctx)?
+                }
                 name => unexpected_name(node, name, ctx),
             }
         }
 
         Ok(Self)
     }
+}
+
+thread_local! {
+    /// `~` paths seen during the current parse.
+    static TILDE_PATHS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_tilde(path: &str) {
+    if path == "~" || path.starts_with("~/") {
+        TILDE_PATHS.with(|t| t.borrow_mut().push(path.to_owned()));
+    }
+}
+
+/// The string arguments of a node's `path` children, as written.
+fn path_literals<S: ErrorSpan>(node: &SpannedNode<S>) -> impl Iterator<Item = &str> {
+    node.children()
+        .filter(|c| &**c.node_name == "path")
+        .filter_map(|c| c.arguments.first())
+        .filter_map(|a| match &*a.literal {
+            knuffel::ast::Literal::String(s) => Some(&**s),
+            _ => None,
+        })
+}
+
+fn note_tilde_paths<S: ErrorSpan>(node: &SpannedNode<S>) {
+    path_literals(node).for_each(note_tilde);
 }
 
 fn unexpected_name<S: ErrorSpan>(node: &SpannedNode<S>, name: &str, ctx: &mut Ctx<S>) {
@@ -238,8 +280,11 @@ fn decode_custom_session<S: ErrorSpan>(
             other => unexpected_name(child, other, ctx),
         }
     }
-    if exec.is_empty() {
-        return Err(DecodeError::missing(node, "custom-session needs `exec`"));
+    if exec.first().is_none_or(|e| e.trim().is_empty()) {
+        return Err(DecodeError::missing(
+            node,
+            "custom-session needs `exec` with a non-empty program",
+        ));
     }
     Ok(CustomSession {
         name: name.unwrap_or_else(|| id.clone()),
@@ -280,8 +325,11 @@ fn decode_power<S: ErrorSpan>(
                             if let [one] = &argv[..] {
                                 argv = one.split_whitespace().map(str::to_owned).collect();
                             }
-                            if argv.is_empty() {
-                                ctx.emit_error(DecodeError::missing(c, "empty `command`"));
+                            if argv.first().is_none_or(|a| a.trim().is_empty()) {
+                                ctx.emit_error(DecodeError::missing(
+                                    c,
+                                    "`command` needs a non-empty program",
+                                ));
                             }
                             ov.command = Some(argv);
                         }
@@ -359,8 +407,18 @@ pub fn parse(
         widgets: Vec::new(),
         ..Config::default()
     };
+    TILDE_PATHS.with(|t| t.borrow_mut().clear());
     let res = parse_with_includes::<ConfigPart, Config>(path, text, start);
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = TILDE_PATHS
+        .with(|t| t.take())
+        .into_iter()
+        .map(|p| {
+            format!(
+                "`{p}` expands against the home of whoever runs swaywardgreet (the `greeter` \
+                 user at boot, not you); use an absolute path"
+            )
+        })
+        .collect();
     let config = res.config.map(|mut config| {
         if config.widgets.is_empty() {
             config.widgets = Config::default().widgets;
@@ -386,10 +444,7 @@ fn sanitize(config: &mut Config, warnings: &mut Vec<String>) {
     for widget in &mut config.widgets {
         match widget {
             Widget::Background(bg) => {
-                let literal = bg.path.as_deref().is_some_and(|p| {
-                    p.file_name().is_some_and(|n| n == "screenshot") && !p.exists()
-                });
-                if bg.screenshot || literal {
+                if bg.screenshot {
                     warnings.push(
                         "background: `screenshot` is not supported by swaywardgreet; \
                          using the background color"

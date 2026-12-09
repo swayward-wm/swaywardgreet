@@ -1,9 +1,10 @@
 //! `swaywardgreet validate`: parse the config and check the unprivileged `greeter` user can read
 //! everything it names.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{Config, LoadError, Widget};
 
@@ -90,32 +91,73 @@ pub(super) fn unreadable_reason_below(
     if principal.uid == 0 {
         return None;
     }
-    let real = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(err) => return Some(format!("cannot be resolved: {err}")),
-    };
     let root = root.and_then(|r| std::fs::canonicalize(r).ok());
-    for dir in real.ancestors().skip(1) {
+    let search = |dir: &Path| -> Option<String> {
+        // Directories above the test root are not ours to judge.
         if root.as_deref().is_some_and(|r| r.starts_with(dir)) && root.as_deref() != Some(dir) {
-            break;
+            return None;
         }
-        let Ok(meta) = std::fs::metadata(dir) else {
-            continue;
+        let meta = match std::fs::metadata(dir) {
+            Ok(m) => m,
+            Err(err) => return Some(format!("cannot be resolved: {dir:?}: {err}")),
         };
-        if principal.class(&meta) & 0o1 == 0 {
+        (principal.class(&meta) & 0o1 == 0).then(|| {
             let hint = if meta.mode() & 0o077 == 0 {
                 " (a private directory; move the file to e.g. /etc/swayward/)"
             } else {
                 ""
             };
-            return Some(format!(
+            format!(
                 "directory {dir:?} (mode {:04o}) is not searchable by {}{hint}",
                 meta.mode() & 0o7777,
                 principal.name
-            ));
+            )
+        })
+    };
+
+    // Walk the path as written, one component at a time, as the kernel would for the greeter:
+    // every directory entered (including through `..` and symlinks) needs search permission.
+    let Ok(abs) = std::path::absolute(path) else {
+        return Some("cannot be made absolute".into());
+    };
+    let mut queue: VecDeque<PathBuf> = abs.components().map(|c| c.as_os_str().into()).collect();
+    let mut cur = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = queue.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => cur = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                if let Some(why) = search(&cur) {
+                    return Some(why);
+                }
+                cur.pop();
+            }
+            Some(Component::Normal(name)) => {
+                if let Some(why) = search(&cur) {
+                    return Some(why);
+                }
+                let next = cur.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        links += 1;
+                        if links > 40 {
+                            return Some("too many levels of symbolic links".into());
+                        }
+                        let Ok(target) = std::fs::read_link(&next) else {
+                            return Some(format!("cannot read symlink {next:?}"));
+                        };
+                        for c in target.components().rev() {
+                            queue.push_front(c.as_os_str().into());
+                        }
+                    }
+                    Ok(_) => cur = next,
+                    Err(err) => return Some(format!("cannot be resolved: {err}")),
+                }
+            }
+            _ => {}
         }
     }
-    match std::fs::metadata(&real) {
+    match std::fs::metadata(&cur) {
         Ok(meta) if principal.class(&meta) & 0o4 == 0 => Some(format!(
             "mode {:04o} is not readable by {}",
             meta.mode() & 0o7777,

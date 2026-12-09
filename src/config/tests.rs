@@ -514,3 +514,81 @@ fn validate_fails_on_parse_error_and_missing_file() {
     assert!(out.error.unwrap().contains("bad.kdl"));
     assert!(!validate(&d.0.join("absent.kdl"), &Principal::nobody()).is_ok());
 }
+
+#[test]
+fn walk_catches_private_dirs_via_dotdot_and_symlinks() {
+    let d = Dir::new();
+    std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let f = d.write("open/file.kdl", "");
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    d.write("private/x", "");
+    let open = d.0.join("open");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(d.0.join("private"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stranger = Principal::nobody();
+    let check = |p: &Path| unreadable_reason_below(p, &stranger, Some(&d.0));
+
+    assert_eq!(check(&f), None);
+    // `..` through a private directory: the canonical target is fine, the walk is not.
+    let via_dotdot = d.0.join("private/../open/file.kdl");
+    assert!(check(&via_dotdot).unwrap().contains("not searchable"));
+    // A symlink whose target sits in the private directory.
+    std::os::unix::fs::symlink(d.0.join("private"), d.0.join("link")).unwrap();
+    let via_link = d.0.join("link/../open/file.kdl");
+    assert!(check(&via_link).unwrap().contains("not searchable"));
+    // A harmless relative symlink still works.
+    std::os::unix::fs::symlink("open/file.kdl", d.0.join("ok-link")).unwrap();
+    assert_eq!(check(&d.0.join("ok-link")), None);
+    std::fs::set_permissions(d.0.join("private"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn screenshot_is_matched_on_the_declared_literal() {
+    let d = Dir::new();
+    // A sibling file called `screenshot` must not stop the fallback...
+    d.write("screenshot", "");
+    let main = d.write(
+        "config.kdl",
+        "background { path \"screenshot\"; color \"#010203\"; }",
+    );
+    let p = Config::load(&main).unwrap();
+    assert_eq!(backgrounds(&p.config)[0].path, None);
+    assert_eq!(p.warnings.len(), 1);
+    // ...and a real path whose file name is `screenshot` is kept.
+    let p = parse("background { path \"/does-not-exist/screenshot\"; }");
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_eq!(
+        backgrounds(&p.config)[0].path.as_deref(),
+        Some(Path::new("/does-not-exist/screenshot"))
+    );
+}
+
+#[test]
+fn tilde_paths_are_flagged() {
+    let p = parse(
+        "include \"~/nope.kdl\" optional=true\nbackground { path \"~/w.png\"; }\nimage { path \"~/a.png\"; }",
+    );
+    assert_eq!(p.warnings.len(), 3, "{:?}", p.warnings);
+    assert!(p.warnings.iter().all(|w| w.contains("greeter")));
+    // Not sticky across parses.
+    assert!(parse("").warnings.is_empty());
+    let d = Dir::new();
+    let main = d.write("config.kdl", "background { path \"~/w.png\"; }");
+    let out = validate(&main, &Principal::nobody());
+    assert!(out.warnings.iter().any(|w| w.contains("~/w.png")));
+}
+
+#[test]
+fn empty_executables_are_rejected() {
+    for bad in [
+        "custom-session \"x\" { exec \"\"; }",
+        "custom-session \"x\" { exec \"  \" \"a\"; }",
+        "session { custom-session \"x\" { exec \"\"; } }",
+        "power { reboot { command \"\"; } }",
+        "power { reboot { command \"  \"; } }",
+        "power { reboot { command \"\" \"a\"; } }",
+    ] {
+        assert!(parse_err(bad), "should fail: {bad}");
+    }
+    assert!(!parse_err("custom-session \"x\" { exec \"a\"; }"));
+}
