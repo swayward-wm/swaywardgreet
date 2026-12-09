@@ -10,6 +10,11 @@
 
 background {
     color "#1e1e2e"
+    // Image wallpapers (PNG, JPEG, WebP, JXL, ...) work in both swaywardgreet and swaywardlock:
+    // path "/etc/swayward/wallpaper.jpg"
+    // fit "cover"
+    // blur { passes 2; offset 4; }
+    // brightness 0.72
 }
 
 label {
