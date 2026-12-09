@@ -53,7 +53,7 @@ check_sessions() {
 }
 
 check_nix_eval() {
-    nix eval --raw .#packages.x86_64-linux.default.name
+    nix eval --raw .#packages.x86_64-linux.default.name || return
     echo
 }
 

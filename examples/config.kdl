@@ -26,7 +26,8 @@ general {
 }
 
 user {
-    // Pre-selected user when there is no remembered one.
+    // Pre-selected user. When set and present, it wins over the remembered user;
+    // remove it to pre-select the last user.
     default "martintrojer"
     remember-last true
     show-users true
@@ -74,6 +75,8 @@ user-selector {
     font "Sans 13"
     rounding 12
     padding 8
+    color "#cdd6f4"
+    background "#313244"
 }
 
 session-selector {
@@ -83,9 +86,11 @@ session-selector {
     font "Sans 13"
     rounding 12
     padding 8
+    color "#cdd6f4"
+    background "#313244"
 }
 
-// Greeter-specific text: $USER $DISPLAY_NAME $SESSION $PROMPT $FAIL $ATTEMPTS $LAYOUT $TIME
+// Greeter-specific text: $USER $DISPLAY_NAME $SESSION $PROMPT $FAIL $ATTEMPTS $LAYOUT $TIME $TIME12
 label {
     text "$PROMPT"
     font "Sans 12"

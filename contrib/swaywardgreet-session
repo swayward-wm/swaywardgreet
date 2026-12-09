@@ -7,9 +7,9 @@
 #
 # Extra arguments, then $SWAYWARDGREET_ARGS (split on whitespace), are passed to swaywardgreet.
 #
-# Exit 0 (login succeeded, greetd is starting the session): quit the compositor at once.
-# Non-zero (crash): log it, wait FAIL_DELAY seconds, then quit, so greetd does not modeset-thrash
-# in a tight restart loop and VT switching stays usable.
+# Exit 0 (login succeeded, greetd is starting the session): ask the compositor to quit at once.
+# Non-zero (crash): log it, wait FAIL_DELAY seconds, then ask it to quit, which slows greetd's
+# restart loop. The quit tries swaywardmsg, niri msg, then swaymsg; if none works it only logs.
 
 FAIL_DELAY=2
 
@@ -19,7 +19,7 @@ log() {
 }
 
 quit_compositor() {
-    swayward msg action quit --skip-confirmation >/dev/null 2>&1 ||
+    swaywardmsg exit >/dev/null 2>&1 ||
         niri msg action quit --skip-confirmation >/dev/null 2>&1 ||
         swaymsg exit >/dev/null 2>&1 ||
         log "could not ask the compositor to exit"

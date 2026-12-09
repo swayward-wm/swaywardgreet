@@ -1,5 +1,6 @@
 // /etc/polkit-1/rules.d/50-swaywardgreet-power.rules
-// Let the greetd `greeter` user run the power actions swaywardgreet offers.
+// Allow the `greeter` user (assumed greetd account) to run these logind actions without
+// authentication: suspend, reboot, power-off, set-reboot-to-firmware-setup.
 polkit.addRule(function(action, subject) {
     var ids = ["suspend", "reboot", "power-off", "set-reboot-to-firmware-setup"];
     if (subject.user == "greeter" && ids.some(function(i) {

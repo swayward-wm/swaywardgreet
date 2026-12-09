@@ -30,5 +30,7 @@ jobs:
         run: nix develop -c contrib/gate --slow
       - name: Check flake formatting
         run: nix fmt -- --check flake.nix
+      - name: Release build
+        run: nix build .#default --no-link --print-build-logs --max-jobs 2 --cores 2
       - name: Build and check the debug Nix package
         run: nix flake check --print-build-logs --max-jobs 2 --cores 2

@@ -18,7 +18,8 @@ input {
         numlock
     }
 
-    // Do not let the power key suspend or power off the greeter session.
+    // Stop swayward from handling the power key (it would suspend); the key is then left to
+    // logind (HandlePowerKey in logind.conf).
     disable-power-key-handling
 }
 

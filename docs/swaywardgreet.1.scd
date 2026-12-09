@@ -8,7 +8,7 @@ swaywardgreet - greetd greeter for the swayward-wm family
 
 *swaywardgreet* [_OPTIONS_]++
 *swaywardgreet validate* [*-c* _PATH_]++
-*swaywardgreet sessions*++
+*swaywardgreet sessions* [*-c* _PATH_]++
 *swaywardgreet users*++
 *swaywardgreet completions* <_SHELL_>
 
@@ -61,7 +61,9 @@ Without a subcommand swaywardgreet runs the greeter.
 
 *--preview*
 	Draw in a window with a mock greetd backend and dry-run power actions, which are logged
-	and never executed. The config reloads when it changes.
+	and never executed. Users and sessions are real (NSS accounts and session files); the
+	mock greetd accepts any non-empty password except "wrong". The config reloads when it
+	changes.
 
 *--preview-output* _NAME_
 	Output name to emulate under *--preview*.
@@ -96,7 +98,8 @@ Without a subcommand swaywardgreet runs the greeter.
 	Cycle user, cycle session, focus the power bar. Configurable in _bindings_.
 
 *e*
-	Type a username when _allow-manual_ is true. *Enter* confirms.
+	With the user pill focused and _allow-manual_ true, type a username. *Enter* confirms.
+	Alternatively cycle the user to _Other..._ and press *Enter*.
 
 *Escape*
 	Cancel the login in progress, username editing or a pending power confirmation.
@@ -116,7 +119,7 @@ _background_ with path "screenshot", _cmd[...]_ labels and _reload-cmd_ are not 
 are ignored with a warning.
 
 Label variables: *$USER*, *$DISPLAY_NAME*, *$SESSION*, *$PROMPT*, *$FAIL*, *$ATTEMPTS*,
-*$LAYOUT*, *$TIME*.
+*$LAYOUT*, *$TIME*, *$TIME12*.
 
 # POWER ACTIONS
 

@@ -14,7 +14,6 @@
           pkg-config,
           installShellFiles,
           scdoc,
-          python3,
           cairo,
           pango,
           libGL,
@@ -45,7 +44,6 @@
             pkg-config
             installShellFiles
             scdoc
-            python3
           ];
 
           buildInputs = [
@@ -54,7 +52,6 @@
             libGL
             libxkbcommon
             wayland
-            python3
           ];
 
           # Full test suite runs in CI via nix develop.
@@ -68,6 +65,8 @@
             scdoc < docs/swaywardgreet.1.scd > swaywardgreet.1
             installManPage swaywardgreet.1
             install -Dm755 contrib/swaywardgreet-session $out/libexec/swaywardgreet-session
+            substituteInPlace $out/libexec/swaywardgreet-session \
+              --replace-fail 'swaywardgreet "$@"' "$out/bin/swaywardgreet \"\$@\""
             mkdir -p $out/share/doc/swaywardgreet
             cp -r docs examples $out/share/doc/swaywardgreet/
             install -m644 README.md LICENSE $out/share/doc/swaywardgreet/
