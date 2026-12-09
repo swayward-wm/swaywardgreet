@@ -9,6 +9,7 @@ use std::{io, thread};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: usize = 4096;
+const READ_BUDGET_CHUNKS: usize = 8;
 
 /// One candidate way to perform an action: argv steps run in order.
 pub type Steps = Vec<Vec<String>>;
@@ -250,7 +251,9 @@ impl Pipe {
     fn read_ready(&mut self) {
         let Some(fd) = &self.fd else { return };
         let mut chunk = [0u8; 1024];
-        loop {
+        // Bounded work per call so a flooding writer can't starve the
+        // caller's deadline check.
+        for _ in 0..READ_BUDGET_CHUNKS {
             // SAFETY: chunk is a valid writable buffer of the given length.
             let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
             if n > 0 {
@@ -601,6 +604,19 @@ mod tests {
         let e = r.unwrap_err();
         assert!(e.contains("denied by polkit"), "{e}");
         assert!(e.contains("Power off"), "{e}");
+    }
+
+    #[test]
+    fn endless_stderr_flood_still_times_out() {
+        let t = Instant::now();
+        let r = execute(
+            PowerAction::Reboot,
+            Some(&sv(&["sh", "-c", "yes >&2"])),
+            false,
+            Duration::from_millis(200),
+        );
+        assert!(r.unwrap_err().contains("timed out"));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]
