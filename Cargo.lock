@@ -730,6 +730,7 @@ checksum = "700d2e5bfc91a042d1d531b46de245085c6a179debedf149aa97c7ca71492078"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1803,6 +1804,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "xkbcommon 0.9.0",
+ "zeroize",
 ]
 
 [[package]]
