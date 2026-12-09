@@ -1,4 +1,7 @@
 mod cli;
+pub mod sessions;
+pub mod state_file;
+pub mod users;
 
 use std::io;
 use std::process::ExitCode;
@@ -36,10 +39,27 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     init_logging(&cli);
+    match &cli.command {
+        Some(Command::Sessions) => {
+            let dirs: Vec<_> = sessions::DEFAULT_WAYLAND_DIRS
+                .iter()
+                .map(Into::into)
+                .collect();
+            for s in sessions::discover(&dirs, &[]) {
+                println!("{}\t{}\t{}", s.id, s.name, s.cmd.join(" "));
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some(Command::Users) => {
+            for u in users::discover(true) {
+                println!("{}\t{}\t{}", u.username, u.display_name, u.uid);
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     let what = match &cli.command {
         Some(Command::Validate) => "validate",
-        Some(Command::Sessions) => "sessions",
-        Some(Command::Users) => "users",
         _ => "run",
     };
     tracing::error!("swaywardgreet {what}: not yet implemented");
