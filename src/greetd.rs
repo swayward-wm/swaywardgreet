@@ -1366,6 +1366,10 @@ mod tests {
             client.recv_timeout(TIMEOUT).unwrap(),
             GreetdEvent::SessionStarted
         );
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while wake_count.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(wake_count.load(Ordering::SeqCst), 2);
 
         drop(client);
