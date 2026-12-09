@@ -191,6 +191,7 @@ pub fn execute(
                 .collect::<Vec<_>>()
                 .join(" && ")
         );
+        // e2e sync marker (tests/e2e/test_greeter.py); keep in sync.
         tracing::info!("{msg}");
         return Ok(Outcome::DryRun(msg));
     }

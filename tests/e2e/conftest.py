@@ -1,6 +1,7 @@
 """Headless Wayland (sway) + mock greetd fixtures for swaywardgreet e2e tests."""
 
 import getpass
+import json
 import os
 import shutil
 import signal
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from mock_greetd import MockGreetdServer
+from virtual_keyboard import VirtualKeyboard
 
 ROOT = Path(__file__).resolve().parents[2]
 DIR_PREFIX = "swg-e2e."
@@ -80,6 +82,7 @@ class GreetEnv:
         self.procs: list[subprocess.Popen] = []
         self.servers: list[MockGreetdServer] = []
         self.sway: subprocess.Popen | None = None
+        self.keyboard: VirtualKeyboard | None = None
 
         env = {k: v for k, v in os.environ.items() if k not in FOREIGN_ENV}
         env["XDG_RUNTIME_DIR"] = str(self.dir)
@@ -90,13 +93,16 @@ class GreetEnv:
 
         try:
             self._start_sway(resolution)
+            self.keyboard = VirtualKeyboard(str(self.dir), self.display)
         except BaseException:
             self.close()
             raise
 
     def _start_sway(self, resolution: str) -> None:
         conf = self.dir / "sway.conf"
-        conf.write_text(f"output HEADLESS-1 resolution {resolution}\n")
+        conf.write_text(
+            f"default_border none\noutput HEADLESS-1 resolution {resolution} position 0 0\n"
+        )
         self.sway = self.spawn(
             ["sway", "-c", str(conf)],
             log="sway.log",
@@ -116,6 +122,19 @@ class GreetEnv:
             raise RuntimeError(f"headless sway did not start:\n{self.log_text('sway.log')}")
         self.env["WAYLAND_DISPLAY"] = display
         self.display = display
+
+        def ipc_ready():
+            socks = sorted(self.dir.glob("sway-ipc.*.sock"))
+            if not socks:
+                return None
+            sock = socks[0]
+            res = self.run(["swaymsg", "--socket", str(sock), "-t", "get_outputs"], check=False)
+            return sock if res.returncode == 0 else None
+
+        ipc_sock = poll(ipc_ready, timeout=10.0)
+        if not ipc_sock:
+            raise RuntimeError(f"headless sway IPC did not become ready:\n{self.log_text('sway.log')}")
+        self.ipc_sock = ipc_sock
 
     def path(self, name: str) -> Path:
         return self.dir / name
@@ -156,13 +175,98 @@ class GreetEnv:
 
     def swaymsg(self, *args: str) -> str:
         assert self.sway is not None
-        sock = self.path(f"sway-ipc.{os.getuid()}.{self.sway.pid}.sock")
-        res = self.run(["swaymsg", "--socket", str(sock), *args])
+        res = self.run(["swaymsg", "--socket", str(self.ipc_sock), *args])
         return res.stdout.decode()
 
+    def add_output(self, resolution: str = "1280x720", pos_x: int = 1280, pos_y: int = 0) -> str:
+        """Create and position an additional headless sway output, returning its name."""
+        before = {o["name"] for o in json.loads(self.swaymsg("-t", "get_outputs"))}
+        self.swaymsg("create_output")
+
+        def find_new():
+            outputs = json.loads(self.swaymsg("-t", "get_outputs"))
+            for o in outputs:
+                if o["name"] not in before:
+                    return o["name"]
+            return None
+
+        name = poll(find_new, timeout=5.0)
+        if not name:
+            raise RuntimeError("sway did not create a new headless output")
+        self.swaymsg("output", name, "resolution", resolution, "position", str(pos_x), str(pos_y))
+        return name
+
+    def capture_ppm(self, output: str | None = None) -> tuple[int, int, bytes]:
+        """Capture a headless sway frame via grim as raw RGB (width, height, rgb_bytes)."""
+        argv = ["grim", "-t", "ppm"]
+        if output is not None:
+            argv += ["-o", output]
+        argv.append("-")
+        res = self.run(argv)
+        data = res.stdout
+        # Parse binary PPM (P6): magic, width, height, maxval (skipping any # comments).
+        idx = 0
+        tokens: list[bytes] = []
+        while len(tokens) < 4:
+            while idx < len(data) and data[idx : idx + 1] in b" \t\r\n":
+                idx += 1
+            if data[idx : idx + 1] == b"#":
+                idx = data.index(b"\n", idx) + 1
+                continue
+            end = idx
+            while end < len(data) and data[end : end + 1] not in b" \t\r\n":
+                end += 1
+            tokens.append(data[idx:end])
+            idx = end
+        # Single whitespace byte separates maxval from raw RGB payload.
+        idx += 1
+        assert tokens[0] == b"P6", f"unexpected PPM magic: {tokens[0]!r}"
+        w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+        assert maxval == 255, f"unexpected PPM maxval: {maxval}"
+        rgb = data[idx:]
+        assert len(rgb) == w * h * 3, f"expected {w * h * 3} RGB bytes, got {len(rgb)}"
+        return w, h, rgb
+
     def wtype(self, *args: str) -> None:
-        # -s 200 waits for the greeter to bind the fresh virtual keyboard & receive its keymap.
-        self.run(["wtype", "-s", "200", "-d", "20", *args])
+        """Send text and/or `-k <KeyName>` strokes over the persistent virtual keyboard."""
+        assert self.keyboard is not None
+        i = 0
+        while i < len(args):
+            if args[i] == "-k":
+                self.keyboard.tap_key(args[i + 1])
+                i += 2
+            else:
+                self.keyboard.type_text(args[i])
+                i += 1
+
+    def wait_for_log(
+        self,
+        marker: str,
+        *,
+        log: str = "greet.log",
+        count: int = 1,
+        timeout: float = 10.0,
+        proc: subprocess.Popen | None = None,
+    ) -> str:
+        """Poll until `marker` appears at least `count` times in `log`."""
+
+        def check():
+            if proc is not None and proc.poll() is not None:
+                return "exited"
+            text = self.log_text(log)
+            if text.count(marker) >= count:
+                return "found"
+            return None
+
+        state = poll(check, timeout=timeout)
+        text = self.log_text(log)
+        if state != "found":
+            rc = proc.poll() if proc is not None else None
+            raise AssertionError(
+                f"did not observe {marker!r} x{count} in {log} "
+                f"(state={state}, rc={rc}, count={text.count(marker)}):\n{text}"
+            )
+        return text
 
     def write_session(
         self,
@@ -256,6 +360,7 @@ input-field {{
         greetd_sock: Path | None = None,
         log: str = "greet.log",
         ready_timeout: float = 10.0,
+        expected_outputs: int = 1,
     ) -> subprocess.Popen:
         argv = [
             self.binary,
@@ -278,7 +383,15 @@ input-field {{
             if proc.poll() is not None:
                 return "exited"
             text = self.log_text(log)
-            if "fractional scale:" in text:
+            # Wait for client-observed first EGL swap on each output, keymap receipt, and
+            # compositor-granted keyboard focus (proving the surface is mapped and ready for keys).
+            # Logged by App::draw_surface/draw_all, App::update_keymap, and App::enter
+            # (src/app.rs); keep in sync.
+            if (
+                text.count("surface frame swapped:") >= expected_outputs
+                and "keymap layouts:" in text
+                and "keyboard focus entered surface" in text
+            ):
                 return "ready"
             return None
 
@@ -289,11 +402,13 @@ input-field {{
                 f"--- {log} ---\n{self.log_text(log)}\n"
                 f"--- sway.log ---\n{self.log_text('sway.log')}"
             )
-        # Brief settle so the compositor finishes mapping the first committed buffer & seat focus.
-        time.sleep(0.15)
         return proc
 
     def close(self) -> None:
+        if self.keyboard is not None:
+            self.keyboard.close()
+            self.keyboard = None
+
         for srv in self.servers:
             srv.close()
         self.servers.clear()
@@ -335,13 +450,15 @@ def greet_env(binary, request):
     try:
         yield env
     finally:
-        keep = request.config.getoption("--keep-logs")
-        if keep:
-            dest = Path(keep) / request.node.name
-            dest.mkdir(parents=True, exist_ok=True)
-            for log in env.dir.glob("*.log"):
-                shutil.copy(log, dest)
-        env.close()
+        try:
+            keep = request.config.getoption("--keep-logs")
+            if keep:
+                dest = Path(keep) / request.node.name
+                dest.mkdir(parents=True, exist_ok=True)
+                for log in env.dir.glob("*.log"):
+                    shutil.copy(log, dest)
+        finally:
+            env.close()
 
 
 @pytest.hookimpl(wrapper=True)

@@ -129,6 +129,7 @@
               pkgs.scdoc
               pkgs.shellcheck
               pkgs.sway
+              pkgs.grim
               pkgs.wtype
               pkgs.mesa
             ];

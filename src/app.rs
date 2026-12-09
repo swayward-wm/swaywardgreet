@@ -683,7 +683,17 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
 
     let discovered_users = users::discover(config.user.show_users);
     let custom_sessions = custom_sessions_from_config(&config.session.custom_sessions);
-    let discovered_sessions = sessions::discover(&config.session.wayland_dirs, &custom_sessions);
+    let mut discovered_sessions =
+        sessions::discover(&config.session.wayland_dirs, &custom_sessions);
+    if discovered_sessions.is_empty() {
+        if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            let fallback_dirs: Vec<PathBuf> = std::env::split_paths(&xdg_dirs)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("wayland-sessions"))
+                .collect();
+            discovered_sessions = sessions::discover(&fallback_dirs, &custom_sessions);
+        }
+    }
     let power_actions = resolve_power_actions(&config);
     let persisted = if cli.preview {
         PersistedState::default()
@@ -983,6 +993,12 @@ impl App {
             }
         }
         self.draw_all();
+        // e2e sync marker (tests/e2e/test_greeter.py); keep in sync.
+        tracing::debug!(
+            "active output changed: prev={:?} curr={:?}",
+            change.previous,
+            change.current
+        );
     }
 
     fn remove_surface_by_id(&mut self, id: u32) {
@@ -1038,7 +1054,7 @@ impl App {
             .is_active(self.surfaces[index].surface_id());
         let opacity = self.fade.opacity();
         let clock = self.fade.clock();
-        if let Err(err) = self.surfaces[index].draw(
+        match self.surfaces[index].draw(
             &mut self.gpu,
             &self.config,
             &self.images,
@@ -1048,7 +1064,17 @@ impl App {
             time,
             active,
         ) {
-            tracing::warn!("error drawing surface: {err:#}");
+            Ok(true) => {
+                // e2e sync marker (tests/e2e/conftest.py); keep in sync.
+                tracing::debug!(
+                    "surface frame swapped: id={}",
+                    self.surfaces[index].surface_id()
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!("error drawing surface: {err:#}");
+            }
         }
     }
 
@@ -1062,7 +1088,7 @@ impl App {
         let clock = self.fade.clock();
         for surface in &mut self.surfaces {
             let active = self.active_output.is_active(surface.surface_id());
-            if let Err(err) = surface.draw(
+            match surface.draw(
                 &mut self.gpu,
                 &self.config,
                 &self.images,
@@ -1072,7 +1098,14 @@ impl App {
                 time,
                 active,
             ) {
-                tracing::warn!("error drawing surface: {err:#}");
+                Ok(true) => {
+                    // e2e sync marker (tests/e2e/conftest.py); keep in sync.
+                    tracing::debug!("surface frame swapped: id={}", surface.surface_id());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!("error drawing surface: {err:#}");
+                }
             }
         }
         self.reschedule_timer();
@@ -1300,23 +1333,46 @@ impl App {
         let mut needs_redraw = false;
         let mut rearm_immediate = false;
         let mut rearm_with_backoff = false;
+        let mut applied_events: Vec<&'static str> = Vec::new();
 
         while let Ok(ev) = self.greetd.try_recv() {
-            match &ev {
-                GreetdEvent::Prompt { .. } | GreetdEvent::AuthSucceeded { .. } => {
+            let label = match &ev {
+                GreetdEvent::Prompt { secret: true, .. } => {
                     self.eager_error_streak = 0;
                     self.eager_rearm_at = None;
+                    Some("prompt (secret)")
                 }
-                GreetdEvent::AuthFailed(_) | GreetdEvent::Cancelled => {
+                GreetdEvent::Prompt { secret: false, .. } => {
+                    self.eager_error_streak = 0;
+                    self.eager_rearm_at = None;
+                    Some("prompt (visible)")
+                }
+                GreetdEvent::AuthSucceeded { .. } => {
+                    self.eager_error_streak = 0;
+                    self.eager_rearm_at = None;
+                    Some("auth_succeeded")
+                }
+                GreetdEvent::AuthFailed(_) => {
                     self.eager_error_streak = 0;
                     self.eager_rearm_at = None;
                     rearm_immediate = true;
+                    Some("auth_failed")
+                }
+                GreetdEvent::Cancelled => {
+                    self.eager_error_streak = 0;
+                    self.eager_rearm_at = None;
+                    rearm_immediate = true;
+                    Some("cancelled")
                 }
                 GreetdEvent::Error(_) => {
                     rearm_with_backoff = true;
+                    Some("error")
                 }
-                _ => {}
-            }
+                GreetdEvent::Info(_)
+                | GreetdEvent::ErrorBanner(_)
+                | GreetdEvent::SessionStarted
+                | GreetdEvent::Fatal(_) => None,
+            };
             let (redraw, exit) = process_greetd_event(
                 ev,
                 &mut self.state,
@@ -1326,6 +1382,9 @@ impl App {
                 Instant::now(),
             );
             needs_redraw |= redraw;
+            if let Some(l) = label {
+                applied_events.push(l);
+            }
             if let Some(code) = exit {
                 self.exit = Some(code);
                 return;
@@ -1345,6 +1404,10 @@ impl App {
 
         if needs_redraw {
             self.draw_all();
+        }
+        // e2e sync marker (tests/e2e/test_greeter.py); keep in sync.
+        for label in applied_events {
+            tracing::debug!("greetd event applied: {label}");
         }
     }
 
@@ -1813,6 +1876,7 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        // e2e sync marker (tests/e2e/test_greeter.py); keep in sync.
         tracing::debug!("seat capability added: {capability}");
         match capability {
             Capability::Keyboard if self.seat_input(&seat).keyboard.is_none() => {
@@ -1909,6 +1973,11 @@ impl KeyboardHandler for App {
             input.keys.focus = Some(surface.clone());
             input.keys.initial_modifiers_pending = true;
         }
+        // e2e sync marker (tests/e2e/conftest.py, tests/e2e/test_greeter.py); keep in sync.
+        tracing::debug!(
+            "keyboard focus entered surface id={}",
+            surface.id().protocol_id()
+        );
     }
 
     fn leave(
@@ -2007,6 +2076,7 @@ impl KeyboardHandler for App {
         keymap: Keymap<'_>,
     ) {
         let names = layout_names(&keymap.as_string());
+        // e2e sync marker (tests/e2e/conftest.py); keep in sync.
         tracing::debug!("keymap layouts: {names:?}");
         self.touch_keyboard(keyboard, false, |k| k.layout_names = names);
     }
