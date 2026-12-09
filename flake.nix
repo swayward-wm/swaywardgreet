@@ -74,7 +74,8 @@
             mkdir -p $out/share/doc/swaywardgreet
             cp -r docs examples $out/share/doc/swaywardgreet/
             install -m644 README.md LICENSE $out/share/doc/swaywardgreet/
-            for example in examples/*.kdl; do
+            # swayward.kdl is a compositor config, not a greeter config: do not validate it here.
+            for example in examples/config.kdl examples/shared-look.kdl; do
               $out/bin/swaywardgreet validate -c "$example"
             done
           '';

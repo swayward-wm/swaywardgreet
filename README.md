@@ -26,6 +26,12 @@ Build with Nix (`nix build`) or Cargo (`cargo build --release`; needs cairo, pan
    | `50-swaywardgreet-power.rules` | `/etc/polkit-1/rules.d/50-swaywardgreet-power.rules` |
    | `swaywardgreet.tmpfiles.conf` | `/usr/lib/tmpfiles.d/swaywardgreet.conf` |
 
+   `examples/config.kdl` includes `shared-look.kdl` by a relative path so it validates in the source tree. After copying it to `/etc/swaywardgreet/`, point the include at the installed file:
+
+   ```
+   sed -i 's|^include "shared-look.kdl"|include "/etc/swayward/shared-look.kdl"|' /etc/swaywardgreet/config.kdl
+   ```
+
 2. Create the state directory: `systemd-tmpfiles --create swaywardgreet.conf`. It holds `state.kdl` (last user and session), is `0700 greeter:greeter`, and the greeter still works if it is unwritable.
 3. Check the config as the `greeter` user would read it, then restart greetd:
 
@@ -39,7 +45,10 @@ greetd runs `swayward -c /etc/swaywardgreet/swayward.kdl` as `greeter` on VT 1. 
 - exit 0, login succeeded: the compositor quits at once (`swayward msg action quit --skip-confirmation`, falling back to `swaymsg exit`);
 - non-zero, crash: the failure goes to stderr and syslog, and the wrapper sleeps 2 s before quitting the compositor, so greetd does not restart in a tight modeset loop.
 
-To use another compositor, point `default_session.command` at it and start `swaywardgreet` from that compositor's startup.
+Other compositors: the compositor must exit after login, or greetd's session and the greeter's compositor run side by side.
+
+- `cage`: `command = "cage -s -- swaywardgreet"`. cage quits when its client exits, so no wrapper is needed.
+- `sway` or `niri`: start `/usr/libexec/swaywardgreet-session` from the compositor's startup (`exec` in sway, `spawn-at-startup` in niri), or run `swaywardgreet; swaymsg exit` (niri: `niri msg action quit --skip-confirmation`). The wrapper also adds the crash backoff. Lock down their default keybindings as `examples/swayward.kdl` does.
 
 The `greeter` user must be able to read the config, every included file and any wallpaper. Keep them under `/etc/swayward/`, not in a `0700` home directory, and use absolute paths: `~` expands to the greeter's home. `validate` warns about unreadable files.
 
@@ -76,7 +85,7 @@ A click focuses or cycles the user and session pills and presses power buttons; 
 
 ## Power actions
 
-`suspend`, `reboot`, `reboot-to-firmware` and `poweroff` run `systemctl --no-ask-password <verb>` (fallback `loginctl`) with a 5 s timeout; errors show in the UI instead of hanging on a missing polkit agent. `reboot-to-firmware` is hidden unless `/sys/firmware/efi` exists and logind allows it, or you set a `command` override. Choose, order and position the buttons, ask for a second press with `confirm`, or override a command (never run through a shell) in `power { }`.
+`suspend`, `reboot`, `reboot-to-firmware` and `poweroff` try, in order, `systemctl --no-ask-password <verb>`, then logind over D-Bus (`busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ...`), then `loginctl --no-ask-password <verb>` (elogind). The next candidate is tried only when the previous program is not installed (`ENOENT`); a failing command is reported, not retried. Each has a 5 s timeout; errors show in the UI instead of hanging on a missing polkit agent. `reboot-to-firmware` is hidden unless `/sys/firmware/efi` exists and logind allows it, or you set a `command` override. Choose, order and position the buttons, ask for a second press with `confirm`, or override a command (never run through a shell) in `power { }`.
 
 Many distributions refuse these logind actions to a non-session user. Install [`examples/50-swaywardgreet-power.rules`](examples/50-swaywardgreet-power.rules) to allow `suspend`, `reboot`, `power-off` and `set-reboot-to-firmware-setup` for `greeter`, and restart polkit.
 
@@ -102,7 +111,7 @@ swaywardgreet completions <SHELL>
 | `-v`, `--verbose` / `-q`, `--quiet` | More / less logging (`RUST_LOG` also works) |
 | `-V`, `--version` / `-h`, `--help` | |
 
-`validate` parses the config and its includes and reports problems. `sessions` and `users` list what the greeter discovers: Wayland sessions from `wayland-dirs` plus `custom-session` entries, and login accounts via NSS.
+`validate` parses the config and its includes and reports problems. `sessions` lists the Wayland sessions the greeter would offer: `.desktop` files from `session { wayland-dirs }` plus `custom-session` entries, read from `-c` (a missing or broken config gives the default `/usr/share/wayland-sessions`). `users` lists login accounts via NSS (UID range and shell filtered) regardless of the config, including `show-users`.
 
 ### Preview
 

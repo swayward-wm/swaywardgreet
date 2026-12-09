@@ -17,9 +17,23 @@ input {
         }
         numlock
     }
+
+    // Do not let the power key suspend or power off the greeter session.
+    disable-power-key-handling
+}
+
+// No hotkey overlay popup at startup.
+hotkey-overlay {
+    skip-at-startup
+}
+
+// No Alt-Tab window switcher (it is already off by default; stated explicitly).
+recent-windows {
+    off
 }
 
 // Only the binds listed here exist.
+// There are no switch-events (lid, tablet) handlers either.
 binds {
     // Keyboard-layout switching. $LAYOUT in a label shows the active one.
     Ctrl+Alt+Space { switch-layout "next"; }

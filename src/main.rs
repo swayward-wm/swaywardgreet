@@ -50,11 +50,11 @@ fn main() -> ExitCode {
     match &cli.command {
         Some(Command::Validate) => config::validate::run(&cli.config),
         Some(Command::Sessions) => {
-            let dirs: Vec<_> = sessions::DEFAULT_WAYLAND_DIRS
-                .iter()
-                .map(Into::into)
-                .collect();
-            for s in sessions::discover(&dirs, &[]) {
+            // Best effort: an unreadable or broken config falls back to the defaults, as in the
+            // greeter itself.
+            let (config, _) = config::Config::load_or_fallback(&cli.config);
+            let custom = app::custom_sessions_from_config(&config.session.custom_sessions);
+            for s in sessions::discover(&config.session.wayland_dirs, &custom) {
                 println!("{}\t{}\t{}", s.id, s.name, s.cmd.join(" "));
             }
             ExitCode::SUCCESS

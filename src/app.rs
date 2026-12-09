@@ -469,7 +469,7 @@ fn harden_process() {
 }
 
 /// Convert config [`CustomSession`] entries into [`Session`]s.
-fn custom_sessions_from_config(custom: &[CustomSession]) -> Vec<Session> {
+pub(crate) fn custom_sessions_from_config(custom: &[CustomSession]) -> Vec<Session> {
     custom
         .iter()
         .map(|c| {

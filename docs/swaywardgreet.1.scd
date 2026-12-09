@@ -32,10 +32,12 @@ Without a subcommand swaywardgreet runs the greeter.
 	_greeter_ user cannot read. Exits non-zero on error.
 
 *sessions*
-	List the discovered Wayland sessions and exit.
+	List the Wayland sessions the greeter would offer and exit: _.desktop_ files from the
+	config's _wayland-dirs_ plus _custom-session_ entries. A missing or broken config gives
+	the default _/usr/share/wayland-sessions_.
 
 *users*
-	List the discovered users and exit.
+	List the discovered login accounts and exit. Ignores the config, including _show-users_.
 
 *completions* _SHELL_
 	Print shell completions for bash, elvish, fish, powershell or zsh.
@@ -118,8 +120,14 @@ Label variables: *$USER*, *$DISPLAY_NAME*, *$SESSION*, *$PROMPT*, *$FAIL*, *$ATT
 
 # POWER ACTIONS
 
-_suspend_, _reboot_, _reboot-to-firmware_ and _poweroff_ run *systemctl --no-ask-password*
-(falling back to *loginctl*) with a 5 second timeout. _reboot-to-firmware_ is hidden unless
+_suspend_, _reboot_, _reboot-to-firmware_ and _poweroff_ try, in order:
+
+. *systemctl --no-ask-password* _verb_
+. logind over D-Bus: *busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager* _method_
+. *loginctl --no-ask-password* _verb_ (elogind)
+
+The next candidate is tried only when the previous program is not installed (ENOENT); a command that runs and fails is reported, not
+retried. Each runs with a 5 second timeout. _reboot-to-firmware_ is hidden unless
 the system booted with EFI and logind allows it, or a _command_ override is configured. The
 _greeter_ user usually needs a polkit rule; see the example 50-swaywardgreet-power.rules.
 
