@@ -1,14 +1,17 @@
 //! Power actions: suspend, reboot, reboot-to-firmware, poweroff.
 
-use std::io::{self, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: usize = 4096;
+
+/// One candidate way to perform an action: argv steps run in order.
+pub type Steps = Vec<Vec<String>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
@@ -16,6 +19,10 @@ pub enum PowerAction {
     Reboot,
     RebootToFirmware,
     Poweroff,
+}
+
+fn sv(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
 }
 
 impl PowerAction {
@@ -37,7 +44,6 @@ impl PowerAction {
         }
     }
 
-    /// Arguments after the `systemctl` / `loginctl` binary.
     fn tail(self) -> &'static [&'static str] {
         match self {
             Self::Suspend => &["suspend"],
@@ -47,16 +53,38 @@ impl PowerAction {
         }
     }
 
-    /// Default argv candidates, tried in order until one is found on PATH.
-    pub fn default_commands(self) -> Vec<Vec<String>> {
-        ["systemctl", "loginctl"]
-            .iter()
-            .map(|bin| {
-                let mut v = vec![bin.to_string(), "--no-ask-password".to_string()];
-                v.extend(self.tail().iter().map(|s| s.to_string()));
-                v
-            })
-            .collect()
+    fn busctl(args: &[&str]) -> Vec<String> {
+        let mut v = sv(&[
+            "busctl",
+            "--system",
+            "call",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        ]);
+        v.extend(args.iter().map(|s| s.to_string()));
+        v
+    }
+
+    /// Candidates tried in order while the first step's binary is missing:
+    /// `systemctl`, then logind over `busctl` (systemd's `loginctl` has no
+    /// power verbs), then `loginctl` (elogind).
+    pub fn default_commands(self) -> Vec<Steps> {
+        let with_bin = |bin: &str| {
+            let mut v = sv(&[bin, "--no-ask-password"]);
+            v.extend(self.tail().iter().map(|s| s.to_string()));
+            v
+        };
+        let bus = match self {
+            Self::Suspend => vec![Self::busctl(&["Suspend", "b", "false"])],
+            Self::Reboot => vec![Self::busctl(&["Reboot", "b", "false"])],
+            Self::Poweroff => vec![Self::busctl(&["PowerOff", "b", "false"])],
+            Self::RebootToFirmware => vec![
+                Self::busctl(&["SetRebootToFirmwareSetup", "b", "true"]),
+                Self::busctl(&["Reboot", "b", "false"]),
+            ],
+        };
+        vec![vec![with_bin("systemctl")], bus, vec![with_bin("loginctl")]]
     }
 }
 
@@ -75,19 +103,8 @@ impl FirmwareProbe for SystemProbe {
     }
 
     fn logind_can_reboot_to_firmware(&self) -> bool {
-        let argv: Vec<String> = [
-            "busctl",
-            "--system",
-            "call",
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "CanRebootToFirmwareSetup",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        match run_capture(&argv, Duration::from_secs(2)) {
+        let argv = PowerAction::busctl(&["CanRebootToFirmwareSetup"]);
+        match run_capture(&argv, Duration::from_secs(2), true) {
             Ok(out) => parse_can_answer(&out),
             Err(_) => false,
         }
@@ -149,33 +166,47 @@ pub enum Outcome {
     DryRun(String),
 }
 
-/// Runs a power action. `override_cmd` replaces the default commands.
+/// Runs a power action. `override_cmd` replaces the default commands; an
+/// empty override is an error, never a silent fallback.
 pub fn execute(
     action: PowerAction,
     override_cmd: Option<&[String]>,
     preview: bool,
     timeout: Duration,
 ) -> Result<Outcome, String> {
-    let candidates = match override_cmd {
-        Some(c) if !c.is_empty() => vec![c.to_vec()],
-        _ => action.default_commands(),
+    let candidates: Vec<Steps> = match override_cmd {
+        Some(c) if c.is_empty() || c[0].trim().is_empty() => {
+            return Err(format!("{}: empty command override", action.label()));
+        }
+        Some(c) => vec![vec![c.to_vec()]],
+        None => action.default_commands(),
     };
     if preview {
-        let msg = format!("Preview mode: would run {}", candidates[0].join(" "));
+        let msg = format!(
+            "Preview mode: would run {}",
+            candidates[0]
+                .iter()
+                .map(|a| a.join(" "))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        );
         tracing::info!("{msg}");
         return Ok(Outcome::DryRun(msg));
     }
-    for argv in &candidates {
-        match run_capture(argv, timeout) {
-            Ok(_) => return Ok(Outcome::Ran),
-            Err(RunError::NotFound) => continue,
-            Err(e) => return Err(format!("{}: {e}", action.label())),
+    'cand: for steps in &candidates {
+        for (i, argv) in steps.iter().enumerate() {
+            match run_capture(argv, timeout, false) {
+                Ok(_) => {}
+                Err(RunError::NotFound) if i == 0 => continue 'cand,
+                Err(e) => return Err(format!("{}: {e}", action.label())),
+            }
         }
+        return Ok(Outcome::Ran);
     }
     Err(format!(
         "{}: command not found ({})",
         action.label(),
-        candidates[0][0]
+        candidates[0][0][0]
     ))
 }
 
@@ -194,25 +225,113 @@ impl std::fmt::Display for RunError {
     }
 }
 
-fn read_bounded<R: Read>(mut r: R) -> String {
-    let mut buf = Vec::new();
-    let _ = (&mut r).take(STDERR_LIMIT as u64).read_to_end(&mut buf);
-    // Drain the rest so the child never blocks on a full pipe.
-    let _ = io::copy(&mut r, &mut io::sink());
-    String::from_utf8_lossy(&buf).trim().to_string()
+/// A non-blocking pipe read end with a bounded capture buffer.
+struct Pipe {
+    fd: Option<OwnedFd>,
+    buf: Vec<u8>,
 }
 
-/// Runs argv in its own session/process group with a timeout.
-/// Returns the (bounded) stderr on success too, for probes that need output
-/// via stdout we use stderr-only here; busctl output is read from stdout below.
-fn run_capture(argv: &[String], timeout: Duration) -> Result<String, RunError> {
+impl Pipe {
+    fn new(fd: Option<OwnedFd>) -> Self {
+        if let Some(fd) = &fd {
+            // SAFETY: plain fcntl on a valid fd we own.
+            unsafe {
+                let fl = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+        Self {
+            fd,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Reads everything currently available; closes the pipe on EOF/error.
+    fn read_ready(&mut self) {
+        let Some(fd) = &self.fd else { return };
+        let mut chunk = [0u8; 1024];
+        loop {
+            // SAFETY: chunk is a valid writable buffer of the given length.
+            let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                let room = STDERR_LIMIT.saturating_sub(self.buf.len());
+                self.buf.extend_from_slice(&chunk[..(n as usize).min(room)]);
+            } else if n == 0 {
+                self.fd = None;
+                return;
+            } else {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    if e.kind() != io::ErrorKind::WouldBlock {
+                        self.fd = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).trim().to_string()
+    }
+}
+
+/// Waits up to `ms` for any open pipe to become readable, then reads them.
+fn pump(pipes: [&mut Pipe; 2], ms: i32) {
+    let [a, b] = pipes;
+    let mut fds: Vec<libc::pollfd> = [&*a, &*b]
+        .iter()
+        .filter_map(|p| p.fd.as_ref())
+        .map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    if fds.is_empty() {
+        if ms > 0 {
+            thread::sleep(Duration::from_millis(ms as u64));
+        }
+    } else {
+        // SAFETY: fds is a valid array of pollfd.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    }
+    a.read_ready();
+    b.read_ready();
+}
+
+/// True once the child has exited, WITHOUT reaping it (the pid/pgid stays
+/// reserved until `wait`, so `killpg` can't hit a recycled id).
+fn exited_nowait(pid: libc::pid_t) -> bool {
+    // SAFETY: zeroed siginfo is a valid out-parameter for waitid.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        r == 0 && info.si_pid() != 0
+    }
+}
+
+/// Runs argv in its own session/process group with a deadline. Never blocks
+/// past the deadline, even if a detached grandchild holds the pipes: stderr
+/// (and stdout when `want_stdout`) are polled non-blockingly and closed on
+/// return. Returns captured stdout (empty unless `want_stdout`).
+fn run_capture(argv: &[String], timeout: Duration, want_stdout: bool) -> Result<String, RunError> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| RunError::Other("empty command".into()))?;
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if want_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     // SAFETY: setsid is async-signal-safe and touches no Rust state.
     unsafe {
@@ -231,44 +350,41 @@ fn run_capture(argv: &[String], timeout: Duration) -> Result<String, RunError> {
         }
     })?;
     let pid = child.id() as libc::pid_t;
-    let out_t = child
-        .stdout
-        .take()
-        .map(|s| thread::spawn(|| read_bounded(s)));
-    let err_t = child
-        .stderr
-        .take()
-        .map(|s| thread::spawn(|| read_bounded(s)));
+    let mut out = Pipe::new(child.stdout.take().map(OwnedFd::from));
+    let mut err = Pipe::new(child.stderr.take().map(OwnedFd::from));
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() >= deadline => {
-                // SAFETY: plain syscall on the group we created via setsid.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RunError::Other(format!(
-                    "timed out after {} ms running {prog}",
-                    timeout.as_millis()
-                )));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(RunError::Other(format!("wait failed: {e}"))),
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pump([&mut out, &mut err], left.as_millis().min(20) as i32);
+        if exited_nowait(pid) {
+            break;
         }
-    };
-    // Stray group members would keep pipes open; make sure the group is gone.
+        if left.is_zero() {
+            // Leader not yet reaped, so the pgid is still ours.
+            // SAFETY: plain syscall on the group we created via setsid.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(RunError::Other(format!(
+                "timed out after {} ms running {prog}",
+                timeout.as_millis()
+            )));
+        }
+    }
+    // Leader is a zombie (unreaped): kill stray group members, then reap.
     // SAFETY: as above.
     unsafe { libc::killpg(pid, libc::SIGKILL) };
-    let stdout = out_t.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_t.and_then(|t| t.join().ok()).unwrap_or_default();
+    let status = child
+        .wait()
+        .map_err(|e| RunError::Other(format!("wait failed: {e}")))?;
+    // Take whatever is already buffered; never wait for EOF.
+    pump([&mut out, &mut err], 0);
+    drop((out.fd.take(), err.fd.take()));
     if status.success() {
-        Ok(stdout)
+        Ok(out.text())
     } else {
-        let why = if stderr.is_empty() {
-            "no error output".to_string()
-        } else {
-            stderr
+        let why = match err.text() {
+            s if s.is_empty() => "no error output".to_string(),
+            s => s,
         };
         Err(RunError::Other(format!("{prog} failed ({status}): {why}")))
     }
@@ -336,14 +452,15 @@ mod tests {
             PowerAction::Poweroff,
         ] {
             let c = a.default_commands();
-            assert_eq!(c[0][0], "systemctl");
-            assert_eq!(c[1][0], "loginctl");
-            for argv in &c {
-                assert_eq!(argv[1], "--no-ask-password");
-            }
+            assert_eq!(c.len(), 3);
+            assert_eq!(c[0][0][0], "systemctl");
+            assert_eq!(c[1][0][0], "busctl");
+            assert_eq!(c[2][0][0], "loginctl");
+            assert_eq!(c[0][0][1], "--no-ask-password");
+            assert_eq!(c[2][0][1], "--no-ask-password");
         }
         assert_eq!(
-            PowerAction::RebootToFirmware.default_commands()[0],
+            PowerAction::RebootToFirmware.default_commands()[0][0],
             sv(&[
                 "systemctl",
                 "--no-ask-password",
@@ -352,9 +469,75 @@ mod tests {
             ])
         );
         assert_eq!(
-            PowerAction::Poweroff.default_commands()[1],
+            PowerAction::Poweroff.default_commands()[2][0],
             sv(&["loginctl", "--no-ask-password", "poweroff"])
         );
+        // systemd loginctl has no power verbs: busctl is the middle fallback.
+        let bus = &PowerAction::Poweroff.default_commands()[1];
+        assert_eq!(bus.len(), 1);
+        assert_eq!(bus[0][6..], sv(&["PowerOff", "b", "false"])[..]);
+        let fw = &PowerAction::RebootToFirmware.default_commands()[1];
+        assert_eq!(fw.len(), 2);
+        assert_eq!(
+            fw[0][6..],
+            sv(&["SetRebootToFirmwareSetup", "b", "true"])[..]
+        );
+        assert_eq!(fw[1][6..], sv(&["Reboot", "b", "false"])[..]);
+    }
+
+    #[test]
+    fn empty_override_is_error() {
+        for c in [sv(&[]), sv(&[""]), sv(&["  ", "x"])] {
+            let r = execute(PowerAction::Reboot, Some(&c), false, DEFAULT_TIMEOUT);
+            assert!(r.unwrap_err().contains("empty command override"));
+            let r = execute(PowerAction::Reboot, Some(&c), true, DEFAULT_TIMEOUT);
+            assert!(r.is_err());
+        }
+    }
+
+    #[test]
+    fn detached_grandchild_holding_stderr_does_not_hang() {
+        // setsid'd grandchild escapes killpg and keeps stderr open for 5 s.
+        let script = "setsid sleep 5 & exit 0";
+        let t = Instant::now();
+        let r = execute(
+            PowerAction::Reboot,
+            Some(&sv(&["sh", "-c", script])),
+            false,
+            Duration::from_millis(200),
+        );
+        assert_eq!(r, Ok(Outcome::Ran));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // Same on failure: stderr already written is still reported.
+        let script = "echo boom >&2; setsid sleep 5 & exit 2";
+        let t = Instant::now();
+        let r = execute(
+            PowerAction::Reboot,
+            Some(&sv(&["sh", "-c", script])),
+            false,
+            Duration::from_millis(200),
+        );
+        assert!(r.unwrap_err().contains("boom"));
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn normal_exit_kills_leftover_group_members() {
+        // Same-group background child must be killed after leader exits.
+        let dir = std::env::temp_dir().join(format!("swg-grp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("late");
+        let script = format!("(sleep 0.5; touch {}) & exit 0", f.display());
+        let r = execute(
+            PowerAction::Reboot,
+            Some(&sv(&["sh", "-c", &script])),
+            false,
+            DEFAULT_TIMEOUT,
+        );
+        assert_eq!(r, Ok(Outcome::Ran));
+        thread::sleep(Duration::from_millis(900));
+        assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -387,21 +570,11 @@ mod tests {
     }
 
     #[test]
-    fn fallback_chain_skips_enoent() {
-        // Drive run_capture the way execute does with a custom candidate list.
-        let cands = [sv(&["/nonexistent/swg-xyz"]), sv(&["true"])];
-        let mut ran = false;
-        for c in &cands {
-            match run_capture(c, DEFAULT_TIMEOUT) {
-                Err(RunError::NotFound) => continue,
-                Ok(_) => {
-                    ran = true;
-                    break;
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        assert!(ran);
+    fn run_capture_reports_not_found_and_stdout() {
+        let r = run_capture(&sv(&["/nonexistent/swg-xyz"]), DEFAULT_TIMEOUT, false);
+        assert!(matches!(r, Err(RunError::NotFound)));
+        let r = run_capture(&sv(&["echo", "hi"]), DEFAULT_TIMEOUT, true).unwrap();
+        assert_eq!(r, "hi");
     }
 
     #[test]
