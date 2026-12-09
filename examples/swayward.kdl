@@ -27,9 +27,16 @@ hotkey-overlay {
     skip-at-startup
 }
 
-// No Alt-Tab window switcher (it is already off by default; stated explicitly).
+// swayward enables the Alt-Tab window switcher unless it is turned off, so `off` is required.
 recent-windows {
     off
+}
+
+// The top-left hot corner is on by default, even over overlay surfaces: turn it off.
+gestures {
+    hot-corners {
+        off
+    }
 }
 
 // Only the binds listed here exist.

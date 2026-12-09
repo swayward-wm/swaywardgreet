@@ -20,6 +20,7 @@ log() {
 
 quit_compositor() {
     swayward msg action quit --skip-confirmation >/dev/null 2>&1 ||
+        niri msg action quit --skip-confirmation >/dev/null 2>&1 ||
         swaymsg exit >/dev/null 2>&1 ||
         log "could not ask the compositor to exit"
 }
