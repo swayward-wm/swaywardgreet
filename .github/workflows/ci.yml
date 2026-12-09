@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: gate, e2e & nix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - name: Fast gate
+        run: nix develop -c contrib/gate --fast
+      - name: Headless sway e2e
+        run: nix develop -c contrib/gate --slow
+      - name: Check flake formatting
+        run: nix fmt -- --check flake.nix
+      - name: Build and check the debug Nix package
+        run: nix flake check --print-build-logs --max-jobs 2 --cores 2
