@@ -28,7 +28,6 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./src
-              ./crates
               ./Cargo.toml
               ./Cargo.lock
             ];

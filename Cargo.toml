@@ -6,7 +6,7 @@ authors = ["Martin Trojer"]
 license = "GPL-3.0-or-later"
 edition = "2021"
 repository = "https://github.com/swayward-wm/swaywardgreet"
-rust-version = "1.87"
+rust-version = "1.88"
 
 [dependencies]
 swayward-ui = { git = "https://github.com/swayward-wm/swaywardlock.git", rev = "6c347654e53630a16e355e6ecaf02f9a42bbe4b0" }
