@@ -188,7 +188,7 @@ impl Surface {
         };
         let swapped = self.canvas.draw(gpu, frame, images, &mut resolver)?;
         if active {
-            layout.input_field = self.canvas.input_field_rect();
+            layout.input_field = self.canvas.input_field_rect().or(layout.input_field);
             self.layout = layout;
         } else {
             self.layout = ControlsLayout::default();

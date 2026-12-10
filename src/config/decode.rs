@@ -247,7 +247,7 @@ fn decode_session<S: ErrorSpan>(
         match &**child.node_name {
             "default" => session.default = Some(parse_arg_node("default", child, ctx)?),
             "remember-last" => session.remember_last = flag(child, ctx)?,
-            "wayland-dirs" => session.wayland_dirs = args::<_, PathBuf>(child, ctx)?,
+            "wayland-dirs" => session.wayland_dirs = Some(args::<_, PathBuf>(child, ctx)?),
             "custom-session" => {
                 let s = decode_custom_session(child, ctx)?;
                 session.custom_sessions.push(s);
@@ -309,6 +309,66 @@ fn decode_power<S: ErrorSpan>(
             }
             "actions" => power.actions = args::<_, PowerActionKind>(child, ctx)?,
             "confirm" => power.confirm = flag(child, ctx)?,
+            "show-labels" => power.show_labels = flag(child, ctx)?,
+            "size" => {
+                let [w, h] = &child.arguments[..] else {
+                    return Err(DecodeError::missing(
+                        child,
+                        "expected two values: width height",
+                    ));
+                };
+                let w: FloatOrInt<1, 2000> = DecodeScalar::decode(w, ctx)?;
+                let h: FloatOrInt<1, 2000> = DecodeScalar::decode(h, ctx)?;
+                power.size = (w.0, h.0);
+            }
+            "padding" => match &child.arguments[..] {
+                [both] => {
+                    let v: FloatOrInt<0, 1000> = DecodeScalar::decode(both, ctx)?;
+                    power.padding = (v.0, v.0);
+                }
+                [x, y] => {
+                    let x: FloatOrInt<0, 1000> = DecodeScalar::decode(x, ctx)?;
+                    let y: FloatOrInt<0, 1000> = DecodeScalar::decode(y, ctx)?;
+                    power.padding = (x.0, y.0);
+                }
+                _ => {
+                    return Err(DecodeError::missing(
+                        child,
+                        "expected one value (pad) or two values (horizontal vertical)",
+                    ));
+                }
+            },
+            "gap" => power.gap = parse_arg_node::<_, FloatOrInt<0, 1000>>("gap", child, ctx)?.0,
+            "margin" => {
+                power.margin = parse_arg_node::<_, FloatOrInt<0, 1000>>("margin", child, ctx)?.0
+            }
+            "rounding" => {
+                power.rounding =
+                    Some(parse_arg_node::<_, FloatOrInt<0, 1000>>("rounding", child, ctx)?.0)
+            }
+            "font" => power.font = parse_arg_node("font", child, ctx)?,
+            "confirm-font" => power.confirm_font = parse_arg_node("confirm-font", child, ctx)?,
+            "color" => power.color = knuffel::Decode::decode_node(child, ctx)?,
+            "background" => power.background = knuffel::Decode::decode_node(child, ctx)?,
+            "border-color" => power.border_color = knuffel::Decode::decode_node(child, ctx)?,
+            "border-size" => {
+                power.border_size =
+                    parse_arg_node::<_, FloatOrInt<0, 100>>("border-size", child, ctx)?.0
+            }
+            "hover-color" => power.hover_color = knuffel::Decode::decode_node(child, ctx)?,
+            "hover-background" => {
+                power.hover_background = Some(knuffel::Decode::decode_node(child, ctx)?)
+            }
+            "focus-border-color" => {
+                power.focus_border_color = knuffel::Decode::decode_node(child, ctx)?
+            }
+            "confirm-color" => power.confirm_color = knuffel::Decode::decode_node(child, ctx)?,
+            "confirm-background" => {
+                power.confirm_background = knuffel::Decode::decode_node(child, ctx)?
+            }
+            "confirm-border-color" => {
+                power.confirm_border_color = knuffel::Decode::decode_node(child, ctx)?
+            }
             other => {
                 let Some(kind) = PowerActionKind::from_name(other) else {
                     unexpected_name(child, other, ctx);
@@ -343,6 +403,12 @@ fn decode_power<S: ErrorSpan>(
                             ov.command = Some(argv);
                         }
                         "confirm" => ov.confirm = Some(flag(c, ctx)?),
+                        "icon" => ov.icon = Some(parse_arg_node("icon", c, ctx)?),
+                        "label" => ov.label = Some(parse_arg_node("label", c, ctx)?),
+                        "confirm-label" => {
+                            ov.confirm_label = Some(parse_arg_node("confirm-label", c, ctx)?)
+                        }
+                        "accent" => ov.accent = Some(knuffel::Decode::decode_node(c, ctx)?),
                         o => unexpected_name(c, o, ctx),
                     }
                 }
@@ -397,6 +463,49 @@ fn decode_selector<S: ErrorSpan>(
             }
             "padding" => {
                 style.padding = parse_arg_node::<_, FloatOrInt<0, 1000>>("padding", child, ctx)?.0
+            }
+            "border-color" => style.border_color = knuffel::Decode::decode_node(child, ctx)?,
+            "border-size" => {
+                style.border_size =
+                    parse_arg_node::<_, FloatOrInt<0, 100>>("border-size", child, ctx)?.0
+            }
+            "hover-border-color" => {
+                style.hover_border_color = knuffel::Decode::decode_node(child, ctx)?
+            }
+            "focus-border-color" => {
+                style.focus_border_color = knuffel::Decode::decode_node(child, ctx)?
+            }
+            "chevron" => style.chevron = parse_arg_node("chevron", child, ctx)?,
+            "chevron-open" => {
+                style.chevron_open = Some(parse_arg_node("chevron-open", child, ctx)?)
+            }
+            "chevron-font" => {
+                style.chevron_font = Some(parse_arg_node("chevron-font", child, ctx)?)
+            }
+            "chevron-color" => {
+                style.chevron_color = Some(knuffel::Decode::decode_node(child, ctx)?)
+            }
+            "menu-background" => {
+                style.menu_background = Some(knuffel::Decode::decode_node(child, ctx)?)
+            }
+            "menu-border-color" => {
+                style.menu_border_color = Some(knuffel::Decode::decode_node(child, ctx)?)
+            }
+            "menu-highlight" => style.menu_highlight = knuffel::Decode::decode_node(child, ctx)?,
+            "menu-highlight-color" => {
+                style.menu_highlight_color = Some(knuffel::Decode::decode_node(child, ctx)?)
+            }
+            "menu-rounding" => {
+                style.menu_rounding =
+                    Some(parse_arg_node::<_, FloatOrInt<0, 1000>>("menu-rounding", child, ctx)?.0)
+            }
+            "menu-gap" => {
+                style.menu_gap = parse_arg_node::<_, FloatOrInt<0, 1000>>("menu-gap", child, ctx)?.0
+            }
+            "menu-align" => style.menu_align = parse_arg_node("menu-align", child, ctx)?,
+            "min-width" => {
+                style.min_width =
+                    parse_arg_node::<_, FloatOrInt<0, 5000>>("min-width", child, ctx)?.0
             }
             other => unexpected_name(child, other, ctx),
         }

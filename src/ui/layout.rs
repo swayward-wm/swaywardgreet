@@ -9,16 +9,35 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use swayward_ui::config::{HAlign, VAlign};
 
 use crate::config::{Config, PowerPosition, SelectorStyle};
-use crate::ui::state::{GreeterState, UiAction};
+use crate::ui::state::{power_kind_from_action, DropdownKind, GreeterState, UiAction};
 
-/// Margin between the power bar / banners and viewport edges (logical px).
+/// Margin between banners and viewport edges (logical px).
 pub const EDGE_MARGIN: f64 = 24.0;
 
-/// Horizontal gap between adjacent power bar buttons (logical px).
-pub const POWER_BUTTON_GAP: f64 = 8.0;
+/// Width reserved for the selector chevron, including the gap before it, scaled to font size.
+pub fn selector_chevron_slot(style: &SelectorStyle) -> f64 {
+    if style.chevron.is_empty() {
+        return 0.0;
+    }
+    let pt = style
+        .chevron_font
+        .as_deref()
+        .and_then(parse_font_size)
+        .or_else(|| parse_font_size(&style.font).map(|p| (p * 0.85).max(12.0)))
+        .unwrap_or(12.0);
+    (pt * 1.5).max(18.0)
+}
 
-/// Padding inside power buttons (horizontal, vertical) in logical px.
-pub const POWER_BUTTON_PAD: (f64, f64) = (14.0, 7.0);
+/// Effective Pango font for a selector's chevron.
+pub fn selector_chevron_font(style: &SelectorStyle) -> String {
+    if let Some(ref f) = style.chevron_font {
+        return f.clone();
+    }
+    match parse_font_size(&style.font) {
+        Some(pt) => format!("Sans {}", (pt * 0.85).round().max(12.0) as u32),
+        None => "Sans 12".to_owned(),
+    }
+}
 
 /// Padding inside status / error banners (horizontal, vertical) in logical px.
 pub const BANNER_PAD: (f64, f64) = (16.0, 10.0);
@@ -32,7 +51,17 @@ pub enum HitTarget {
     InputField,
     UserPill,
     SessionPill,
+    DropdownItem(DropdownKind, usize),
+    DropdownPanel,
     PowerButton(usize),
+}
+
+/// Logical geometry of an open selector dropdown popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropdownLayout {
+    pub kind: DropdownKind,
+    pub panel: Rectangle<f64, Logical>,
+    pub items: Vec<Rectangle<f64, Logical>>,
 }
 
 /// Cursor shape hint for `wp-cursor-shape-v1` (or `wl_cursor_theme` fallback).
@@ -49,7 +78,9 @@ pub enum CursorKind {
 pub struct MeasuredSizes {
     pub user_text: Option<Size<f64, Logical>>,
     pub session_text: Option<Size<f64, Logical>>,
+    pub dropdown_items: Vec<Option<Size<f64, Logical>>>,
     pub power_texts: Vec<Option<Size<f64, Logical>>>,
+    pub power_confirm_texts: Vec<Option<Size<f64, Logical>>>,
     pub error_text: Option<Size<f64, Logical>>,
     pub status_text: Option<Size<f64, Logical>>,
 }
@@ -60,6 +91,7 @@ pub struct ControlsLayout {
     pub input_field: Option<Rectangle<f64, Logical>>,
     pub user_pill: Option<Rectangle<f64, Logical>>,
     pub session_pill: Option<Rectangle<f64, Logical>>,
+    pub dropdown: Option<DropdownLayout>,
     pub power_buttons: Vec<Rectangle<f64, Logical>>,
     pub error_banner: Option<Rectangle<f64, Logical>>,
     pub status_banner: Option<Rectangle<f64, Logical>>,
@@ -92,20 +124,43 @@ impl ControlsLayout {
         measured: &MeasuredSizes,
     ) -> Self {
         let user_pill = state.show_user_pill().then(|| {
-            let text_size = measured.user_text.unwrap_or_else(|| {
-                estimate_text_size(state.user_pill_label(), &config.user_selector.font)
-            });
-            place_pill(&config.user_selector, text_size, viewport)
+            let label = state.user_pill_display();
+            let text_size = measured
+                .user_text
+                .unwrap_or_else(|| estimate_text_size(&label, &config.user_selector.font));
+            let show_chevron = state.user_pill_has_dropdown() && !state.user_pill_is_editing();
+            place_pill(&config.user_selector, text_size, show_chevron, viewport)
         });
 
         let session_pill = state.session_pill_label().map(|label| {
             let text_size = measured
                 .session_text
                 .unwrap_or_else(|| estimate_text_size(label, &config.session_selector.font));
-            place_pill(&config.session_selector, text_size, viewport)
+            place_pill(&config.session_selector, text_size, true, viewport)
         });
 
-        let power_buttons = layout_power_bar(viewport, config, state, &measured.power_texts);
+        let dropdown = state.open_dropdown.and_then(|kind| {
+            let (anchor, style) = match kind {
+                DropdownKind::User => (user_pill?, &config.user_selector),
+                DropdownKind::Session => (session_pill?, &config.session_selector),
+            };
+            layout_dropdown(
+                kind,
+                anchor,
+                style,
+                &state.dropdown_items(kind),
+                &measured.dropdown_items,
+                viewport,
+            )
+        });
+
+        let power_buttons = layout_power_bar(
+            viewport,
+            config,
+            state,
+            &measured.power_texts,
+            &measured.power_confirm_texts,
+        );
 
         let max_banner_w = (viewport.w - 2.0 * EDGE_MARGIN).clamp(160.0, 720.0);
         let mut banner_y = if matches!(
@@ -148,10 +203,12 @@ impl ControlsLayout {
             )
         });
 
+        let input_field = input_field_rect.or_else(|| ring_indicator_rect(config, viewport));
         Self {
-            input_field: input_field_rect,
+            input_field,
             user_pill,
             session_pill,
+            dropdown,
             power_buttons,
             error_banner,
             status_banner,
@@ -170,6 +227,17 @@ impl ControlsLayout {
         if let Some(rect) = self.status_banner {
             if rect_contains(rect, point) {
                 return None;
+            }
+        }
+        // Open dropdown popup floats above pills and power buttons.
+        if let Some(ref dd) = self.dropdown {
+            for (i, rect) in dd.items.iter().enumerate() {
+                if rect_contains(*rect, point) {
+                    return Some(HitTarget::DropdownItem(dd.kind, i));
+                }
+            }
+            if rect_contains(dd.panel, point) {
+                return Some(HitTarget::DropdownPanel);
             }
         }
         for (i, rect) in self.power_buttons.iter().enumerate() {
@@ -196,13 +264,17 @@ impl ControlsLayout {
     }
 
     /// Cursor shape to display at logical coordinate `point`.
-    pub fn cursor_kind(&self, point: Point<f64, Logical>) -> CursorKind {
+    pub fn cursor_kind(&self, point: Point<f64, Logical>, user_pill_editing: bool) -> CursorKind {
         match self.hit_test(point) {
             Some(HitTarget::InputField) => CursorKind::Text,
-            Some(HitTarget::UserPill | HitTarget::SessionPill | HitTarget::PowerButton(_)) => {
-                CursorKind::Pointer
-            }
-            None => CursorKind::Default,
+            Some(HitTarget::UserPill) if user_pill_editing => CursorKind::Text,
+            Some(
+                HitTarget::UserPill
+                | HitTarget::SessionPill
+                | HitTarget::DropdownItem(_, _)
+                | HitTarget::PowerButton(_),
+            ) => CursorKind::Pointer,
+            Some(HitTarget::DropdownPanel) | None => CursorKind::Default,
         }
     }
 }
@@ -222,6 +294,8 @@ impl GreeterState {
             Some(HitTarget::InputField) => self.focus_input(),
             Some(HitTarget::UserPill) => self.activate_user_pill(),
             Some(HitTarget::SessionPill) => self.activate_session_pill(),
+            Some(HitTarget::DropdownItem(kind, idx)) => self.select_dropdown_item(kind, idx),
+            Some(HitTarget::DropdownPanel) => UiAction::None,
             Some(HitTarget::PowerButton(idx)) => self.activate_power_button(idx, now),
             None => self.clear_pending_power_confirm(),
         }
@@ -277,59 +351,156 @@ pub fn place_aligned(
 fn place_pill(
     style: &SelectorStyle,
     text_size: Size<f64, Logical>,
+    show_chevron: bool,
     viewport: Size<f64, Logical>,
 ) -> Rectangle<f64, Logical> {
     let hpad = (style.padding * 1.75).max(8.0);
     let vpad = (style.padding * 0.75).max(4.0);
+    let chevron_slot = if show_chevron {
+        selector_chevron_slot(style)
+    } else {
+        0.0
+    };
     let size = Size::<f64, Logical>::from((
-        (text_size.w + 2.0 * hpad).max(96.0),
-        (text_size.h + 2.0 * vpad).max(28.0),
+        (text_size.w + chevron_slot + 2.0 * hpad).max(style.min_width),
+        (text_size.h + 2.0 * vpad).max(36.0),
     ));
     let loc = place_aligned(style.halign, style.valign, style.position, size, viewport);
     Rectangle::new(loc, size)
+}
+
+fn layout_dropdown(
+    kind: DropdownKind,
+    anchor: Rectangle<f64, Logical>,
+    style: &SelectorStyle,
+    labels: &[String],
+    measured: &[Option<Size<f64, Logical>>],
+    viewport: Size<f64, Logical>,
+) -> Option<DropdownLayout> {
+    if labels.is_empty() {
+        return None;
+    }
+    let outer_pad = (style.padding * 0.5).clamp(4.0, 12.0);
+    let item_hpad = (style.padding * 1.25).max(10.0);
+    let item_vpad = (style.padding * 0.55).max(5.0);
+    let item_gap = 2.0;
+
+    let item_sizes: Vec<Size<f64, Logical>> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let ts = measured
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| estimate_text_size(label, &style.font));
+            Size::from((ts.w + 2.0 * item_hpad, (ts.h + 2.0 * item_vpad).max(32.0)))
+        })
+        .collect();
+
+    let content_w = item_sizes
+        .iter()
+        .map(|s| s.w)
+        .fold(anchor.size.w - 2.0 * outer_pad, f64::max);
+    let panel_w = (content_w + 2.0 * outer_pad).min((viewport.w - 2.0 * EDGE_MARGIN).max(112.0));
+    let item_w = (panel_w - 2.0 * outer_pad).max(1.0);
+    let panel_h = 2.0 * outer_pad
+        + item_sizes.iter().map(|s| s.h).sum::<f64>()
+        + item_gap * (item_sizes.len().saturating_sub(1) as f64);
+
+    // Center horizontally on the anchor pill, clamped to viewport margins.
+    let ideal_x = anchor.loc.x + (anchor.size.w - panel_w) / 2.0;
+    let max_x = (viewport.w - EDGE_MARGIN - panel_w).max(EDGE_MARGIN);
+    let panel_x = ideal_x.clamp(EDGE_MARGIN, max_x);
+
+    // Open downward if there is room; otherwise flip upward above the anchor pill.
+    let below_y = anchor.loc.y + anchor.size.h + style.menu_gap;
+    let above_y = anchor.loc.y - style.menu_gap - panel_h;
+    let panel_y = if below_y + panel_h <= viewport.h - EDGE_MARGIN || above_y < EDGE_MARGIN {
+        below_y.min((viewport.h - EDGE_MARGIN - panel_h).max(EDGE_MARGIN))
+    } else {
+        above_y
+    };
+
+    let panel = Rectangle::new(
+        Point::from((panel_x, panel_y)),
+        Size::from((panel_w, panel_h)),
+    );
+    let mut y = panel_y + outer_pad;
+    let mut items = Vec::with_capacity(item_sizes.len());
+    for s in item_sizes {
+        items.push(Rectangle::new(
+            Point::from((panel_x + outer_pad, y)),
+            Size::from((item_w, s.h)),
+        ));
+        y += s.h + item_gap;
+    }
+
+    Some(DropdownLayout { kind, panel, items })
 }
 
 fn layout_power_bar(
     viewport: Size<f64, Logical>,
     config: &Config,
     state: &GreeterState,
-    measured: &[Option<Size<f64, Logical>>],
+    idle_texts: &[Option<Size<f64, Logical>>],
+    confirm_texts: &[Option<Size<f64, Logical>>],
 ) -> Vec<Rectangle<f64, Logical>> {
     if state.power_actions.is_empty() {
         return Vec::new();
     }
 
+    let p = &config.power;
+    let (min_w, min_h) = p.size;
+    let (pad_x, pad_y) = p.padding;
+
     let sizes: Vec<Size<f64, Logical>> = state
         .power_actions
         .iter()
         .enumerate()
-        .map(|(i, _)| {
-            let label = state.power_button_label(i).unwrap_or("");
-            let ts = measured
-                .get(i)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| estimate_text_size(label, "Sans 12"));
-            Size::from((
-                (ts.w + 2.0 * POWER_BUTTON_PAD.0).max(80.0),
-                (ts.h + 2.0 * POWER_BUTTON_PAD.1).max(30.0),
-            ))
+        .map(|(i, action)| {
+            let kind = power_kind_from_action(*action);
+            if state.is_power_confirm_pending(i) {
+                let label = p.confirm_label_for(kind);
+                let ts = confirm_texts
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| estimate_text_size(label, &p.confirm_font));
+                Size::from((
+                    (ts.w + 2.0 * pad_x).max(min_w),
+                    (ts.h + 2.0 * pad_y).max(min_h),
+                ))
+            } else if p.show_labels {
+                let label = p.label_for(kind);
+                let ts = idle_texts
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| estimate_text_size(label, &p.font));
+                Size::from((
+                    (ts.w + 2.0 * pad_x).max(min_w),
+                    (ts.h + 2.0 * pad_y).max(min_h),
+                ))
+            } else {
+                Size::from((min_w, min_h))
+            }
         })
         .collect();
 
-    let total_w: f64 = sizes.iter().map(|s| s.w).sum::<f64>()
-        + POWER_BUTTON_GAP * (sizes.len().saturating_sub(1) as f64);
+    let total_w: f64 =
+        sizes.iter().map(|s| s.w).sum::<f64>() + p.gap * (sizes.len().saturating_sub(1) as f64);
     let row_h = sizes.iter().map(|s| s.h).fold(0.0_f64, f64::max);
 
-    let start_x = match config.power.position {
-        PowerPosition::TopLeft | PowerPosition::BottomLeft => EDGE_MARGIN,
+    let start_x = match p.position {
+        PowerPosition::TopLeft | PowerPosition::BottomLeft => p.margin,
         PowerPosition::TopCenter | PowerPosition::BottomCenter => (viewport.w - total_w) / 2.0,
-        PowerPosition::TopRight | PowerPosition::BottomRight => viewport.w - EDGE_MARGIN - total_w,
+        PowerPosition::TopRight | PowerPosition::BottomRight => viewport.w - p.margin - total_w,
     };
-    let start_y = match config.power.position {
-        PowerPosition::TopLeft | PowerPosition::TopCenter | PowerPosition::TopRight => EDGE_MARGIN,
+    let start_y = match p.position {
+        PowerPosition::TopLeft | PowerPosition::TopCenter | PowerPosition::TopRight => p.margin,
         PowerPosition::BottomLeft | PowerPosition::BottomCenter | PowerPosition::BottomRight => {
-            viewport.h - EDGE_MARGIN - row_h
+            viewport.h - p.margin - row_h
         }
     };
 
@@ -338,7 +509,7 @@ fn layout_power_bar(
     for s in sizes {
         let y = start_y + (row_h - s.h) / 2.0;
         rects.push(Rectangle::new(Point::from((x, y)), s));
-        x += s.w + POWER_BUTTON_GAP;
+        x += s.w + p.gap;
     }
     rects
 }
@@ -366,6 +537,25 @@ fn parse_font_size(font: &str) -> Option<f64> {
         .filter(|&s| s > 0.0 && s.is_finite())
 }
 
+fn ring_indicator_rect(
+    config: &Config,
+    viewport: Size<f64, Logical>,
+) -> Option<Rectangle<f64, Logical>> {
+    config.widgets.iter().find_map(|w| match w {
+        crate::config::Widget::RingIndicator(r) => {
+            let diam = (r.radius + r.thickness) * 2.0;
+            let size = Size::<f64, Logical>::from((diam, diam));
+            let pos = (
+                r.common.position.0.resolve(viewport.w),
+                r.common.position.1.resolve(viewport.h),
+            );
+            let loc = place_aligned(r.common.halign, r.common.valign, pos, size, viewport);
+            Some(Rectangle::new(loc, size))
+        }
+        _ => None,
+    })
+}
+
 fn rect_contains(rect: Rectangle<f64, Logical>, pt: Point<f64, Logical>) -> bool {
     pt.x >= rect.loc.x
         && pt.x < rect.loc.x + rect.size.w
@@ -381,7 +571,7 @@ mod tests {
     use crate::power::PowerAction;
     use crate::sessions::Session;
     use crate::state_file::PersistedState;
-    use crate::ui::state::{FocusTarget, InputMode, OTHER_USER_LABEL};
+    use crate::ui::state::{FocusTarget, InputMode};
     use crate::users::UserEntry;
 
     fn sample_state_and_config() -> (Config, GreeterState) {
@@ -462,7 +652,11 @@ mod tests {
                 let phys_y = c.y * scale;
                 let logical_pt = Point::<f64, Logical>::from((phys_x / scale, phys_y / scale));
                 assert_eq!(layout.hit_test(logical_pt), Some(expected), "scale={scale}");
-                assert_eq!(layout.cursor_kind(logical_pt), cursor, "scale={scale}");
+                assert_eq!(
+                    layout.cursor_kind(logical_pt, false),
+                    cursor,
+                    "scale={scale}"
+                );
             };
 
             check(input_rect, HitTarget::InputField, CursorKind::Text);
@@ -475,7 +669,7 @@ mod tests {
             // Empty corner returns None / Default.
             let empty = Point::<f64, Logical>::from((5.0, 5.0));
             assert_eq!(layout.hit_test(empty), None);
-            assert_eq!(layout.cursor_kind(empty), CursorKind::Default);
+            assert_eq!(layout.cursor_kind(empty, false), CursorKind::Default);
         }
     }
 
@@ -492,33 +686,49 @@ mod tests {
         let reboot_pt = center(layout.power_buttons[1]);
         let input_pt = center(input_rect);
 
-        // Click UserPill -> bob -> Other... -> enters ManualUsername.
-        assert!(matches!(
-            st.on_pointer_click(&layout, user_pt, now),
-            UiAction::UserChanged { ref username } if username == "bob"
-        ));
-        assert_eq!(st.focus, FocusTarget::UserPill);
-
+        // Click UserPill opens User dropdown; clicking item 1 selects "bob" and returns to Input.
         assert!(matches!(
             st.on_pointer_click(&layout, user_pt, now),
             UiAction::Redraw
         ));
-        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
-
+        assert_eq!(st.open_dropdown, Some(DropdownKind::User));
+        let dd_layout = ControlsLayout::compute(viewport, &cfg, &st, Some(input_rect));
+        let dd = dd_layout.dropdown.as_ref().expect("user dropdown open");
+        assert_eq!(dd.items.len(), 3); // alice, bob, Other...
         assert!(matches!(
-            st.on_pointer_click(&layout, user_pt, now),
+            st.on_pointer_click(&dd_layout, center(dd.items[1]), now),
+            UiAction::UserChanged { ref username } if username == "bob"
+        ));
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(st.focus, FocusTarget::Input);
+
+        // Open User dropdown again and click "Other..." -> enters ManualUsername inline in
+        // UserPill.
+        st.on_pointer_click(&layout, user_pt, now);
+        let dd_layout = ControlsLayout::compute(viewport, &cfg, &st, Some(input_rect));
+        let other_pt = center(dd_layout.dropdown.as_ref().unwrap().items[2]);
+        assert!(matches!(
+            st.on_pointer_click(&dd_layout, other_pt, now),
             UiAction::Redraw
         ));
         assert_eq!(st.input_mode, InputMode::ManualUsername);
-        assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.focus, FocusTarget::UserPill);
+        assert_eq!(layout.cursor_kind(user_pt, true), CursorKind::Text);
 
         // Scroll over UserPill cycles back to alice.
         st.on_pointer_scroll(&layout, user_pt, 1.0);
         assert_eq!(st.current_username(), Some("alice"));
 
-        // Click & scroll over SessionPill.
+        // Click SessionPill opens Session dropdown; clicking item 1 picks "Niri".
         st.on_pointer_click(&layout, session_pt, now);
+        assert_eq!(st.open_dropdown, Some(DropdownKind::Session));
+        let sdd_layout = ControlsLayout::compute(viewport, &cfg, &st, Some(input_rect));
+        let niri_pt = center(sdd_layout.dropdown.as_ref().unwrap().items[1]);
+        st.on_pointer_click(&sdd_layout, niri_pt, now);
+        assert_eq!(st.open_dropdown, None);
         assert_eq!(st.session_pill_label(), Some("Niri"));
+
+        // Scroll over closed SessionPill still quick-cycles back to Swayward.
         st.on_pointer_scroll(&layout, session_pt, -1.0);
         assert_eq!(st.session_pill_label(), Some("Swayward"));
 

@@ -57,7 +57,8 @@ use crate::scale;
 use crate::sessions::{self, Session};
 use crate::state_file::{self, PersistedState};
 use crate::surface::{ActiveChange, ActiveOutputTracker, Images, OutputInfo, Role, Surface};
-use crate::ui::layout::CursorKind;
+use crate::ui::layout::{CursorKind, HitTarget};
+use crate::ui::state::HoverTarget;
 use crate::ui::state::{power_action_from_kind, power_kind_from_action, GreeterState, KeyModifiers, UiAction};
 use crate::users;
 
@@ -683,17 +684,8 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
 
     let discovered_users = users::discover(config.user.show_users);
     let custom_sessions = custom_sessions_from_config(&config.session.custom_sessions);
-    let mut discovered_sessions =
-        sessions::discover(&config.session.wayland_dirs, &custom_sessions);
-    if discovered_sessions.is_empty() {
-        if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS") {
-            let fallback_dirs: Vec<PathBuf> = std::env::split_paths(&xdg_dirs)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join("wayland-sessions"))
-                .collect();
-            discovered_sessions = sessions::discover(&fallback_dirs, &custom_sessions);
-        }
-    }
+    let wayland_dirs = config.session.effective_wayland_dirs();
+    let discovered_sessions = sessions::discover(&wayland_dirs, &custom_sessions);
     let power_actions = resolve_power_actions(&config);
     let persisted = if cli.preview {
         PersistedState::default()
@@ -1432,8 +1424,8 @@ impl App {
 
                 let discovered_users = users::discover(parsed.config.user.show_users);
                 let custom = custom_sessions_from_config(&parsed.config.session.custom_sessions);
-                let discovered_sessions =
-                    sessions::discover(&parsed.config.session.wayland_dirs, &custom);
+                let wayland_dirs = parsed.config.session.effective_wayland_dirs();
+                let discovered_sessions = sessions::discover(&wayland_dirs, &custom);
                 let power_actions = resolve_power_actions(&parsed.config);
                 self.images = Images::load_all(&parsed.config.widgets);
                 self.fade.set_config(parsed.config.animations);
@@ -1615,6 +1607,30 @@ impl App {
         }
     }
 
+    fn update_pointer_hover(&mut self, surface: &wl_surface::WlSurface, pos: (f64, f64)) {
+        let hover = self
+            .surfaces
+            .iter()
+            .find(|s| s.wl_surface() == surface)
+            .filter(|s| self.active_output.is_active(s.surface_id()))
+            .and_then(|s| match s.layout.hit_test(Point::from(pos)) {
+                Some(HitTarget::UserPill) => Some(HoverTarget::UserPill),
+                Some(HitTarget::SessionPill) => Some(HoverTarget::SessionPill),
+                Some(HitTarget::DropdownItem(kind, idx)) => {
+                    Some(HoverTarget::DropdownItem(kind, idx))
+                }
+                Some(HitTarget::PowerButton(i)) => Some(HoverTarget::PowerButton(i)),
+                Some(HitTarget::InputField | HitTarget::DropdownPanel) | None => None,
+            });
+        if let Some(HoverTarget::DropdownItem(_, idx)) = hover {
+            self.state.dropdown_highlight = idx;
+        }
+        if self.state.hover != hover {
+            self.state.hover = hover;
+            self.draw_all();
+        }
+    }
+
     fn update_pointer_cursor(
         &mut self,
         pointer: &wl_pointer::WlPointer,
@@ -1623,12 +1639,13 @@ impl App {
         force: bool,
     ) {
         let hide_cursor = self.config.general.hide_cursor;
+        let user_editing = self.state.user_pill_is_editing();
         let kind = self
             .surfaces
             .iter()
             .find(|s| s.wl_surface() == surface)
             .filter(|s| self.active_output.is_active(s.surface_id()))
-            .map(|s| s.layout.cursor_kind(Point::from(pos)))
+            .map(|s| s.layout.cursor_kind(Point::from(pos), user_editing))
             .unwrap_or(CursorKind::Default);
 
         let conn = self.conn.clone();
@@ -2121,6 +2138,7 @@ impl PointerHandler for App {
                         input.pointer_enter_serial = Some(serial);
                         input.last_cursor_kind = None;
                     }
+                    self.update_pointer_hover(&event.surface, event.position);
                     self.update_pointer_cursor(pointer, &event.surface, event.position, true);
                 }
                 PointerEventKind::Leave { .. } => {
@@ -2132,6 +2150,9 @@ impl PointerHandler for App {
                         input.last_cursor_kind = None;
                         input.scroll_accum_y = 0.0;
                     }
+                    if self.state.hover.take().is_some() {
+                        self.draw_all();
+                    }
                 }
                 PointerEventKind::Motion { .. } => {
                     if let Some(input) = self.inputs.iter_mut().find(|i| {
@@ -2139,6 +2160,7 @@ impl PointerHandler for App {
                     }) {
                         input.pointer_pos = event.position;
                     }
+                    self.update_pointer_hover(&event.surface, event.position);
                     self.update_pointer_cursor(pointer, &event.surface, event.position, false);
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {

@@ -54,7 +54,8 @@ fn main() -> ExitCode {
             // greeter itself.
             let (config, _) = config::Config::load_or_fallback(&cli.config);
             let custom = app::custom_sessions_from_config(&config.session.custom_sessions);
-            for s in sessions::discover(&config.session.wayland_dirs, &custom) {
+            let wayland_dirs = config.session.effective_wayland_dirs();
+            for s in sessions::discover(&wayland_dirs, &custom) {
                 println!("{}\t{}\t{}", s.id, s.name, s.cmd.join(" "));
             }
             ExitCode::SUCCESS

@@ -55,6 +55,10 @@ KEY_SPACE = 57
 KEY_F2 = 60
 KEY_F3 = 61
 KEY_F10 = 68
+KEY_UP = 103
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
 
 SHIFT_MASK = 1
 
@@ -68,6 +72,10 @@ NAMED_KEYS: dict[str, int] = {
     "F2": KEY_F2,
     "F3": KEY_F3,
     "F10": KEY_F10,
+    "Up": KEY_UP,
+    "Left": KEY_LEFT,
+    "Right": KEY_RIGHT,
+    "Down": KEY_DOWN,
 }
 
 # Map ASCII characters to (evdev_keycode, shifted).
@@ -137,6 +145,7 @@ xkb_keycodes "evdev" {
     <AB06> = 57; <AB07> = 58; <AB09> = 60; <AB10> = 61;
     <SPCE> = 65;
     <FK02> = 68; <FK03> = 69; <FK10> = 76;
+    <UP> = 111; <LEFT> = 113; <RGHT> = 114; <DOWN> = 116;
 };
 xkb_types "minimal" {
     virtual_modifiers NumLock;
@@ -215,6 +224,10 @@ xkb_symbols "us" {
     key <FK02> { [ F2 ] };
     key <FK03> { [ F3 ] };
     key <FK10> { [ F10 ] };
+    key <UP>   { [ Up ] };
+    key <LEFT> { [ Left ] };
+    key <RGHT> { [ Right ] };
+    key <DOWN> { [ Down ] };
     modifier_map Shift { <LFSH> };
 };
 };

@@ -426,11 +426,13 @@ def test_pointer_click_cycles_session(greet_env):
         greet_env.wait_for_log("seat capability added: pointer", proc=proc)
 
         swaps_before = greet_env.log_text("greet.log").count("surface frame swapped:")
+        # Click opens the session dropdown; Down + Return picks Beta and returns focus to Input.
         ptr.click(640, 580)
         greet_env.wait_for_log("surface frame swapped:", count=swaps_before + 1, proc=proc)
 
-        # Return focus to the input field by clicking it.
-        ptr.click(640, 360)
+    swaps_before = greet_env.log_text("greet.log").count("surface frame swapped:")
+    greet_env.wtype("-k", "Down", "-k", "Return")
+    greet_env.wait_for_log("surface frame swapped:", count=swaps_before + 1, proc=proc)
 
     greet_env.wtype("pw", "-k", "Return")
 
@@ -516,11 +518,14 @@ def test_multi_output_focus_handoff_and_unplug(greet_env):
         )
         greet_env.wait_for_log(f"keyboard focus entered surface id={other_id}", proc=proc)
 
-        # Click the session pill on HEADLESS-2 (1280 + 640, 580) to prove controls moved there.
+        # Click the session pill on HEADLESS-2 (1280 + 640, 580) to open its dropdown and pick Beta.
         swaps_before = greet_env.log_text("greet.log").count("surface frame swapped:")
         ptr.click(1920, 580)
         greet_env.wait_for_log("surface frame swapped:", count=swaps_before + 1, proc=proc)
-        ptr.click(1920, 360)
+
+    swaps_before = greet_env.log_text("greet.log").count("surface frame swapped:")
+    greet_env.wtype("-k", "Down", "-k", "Return")
+    greet_env.wait_for_log("surface frame swapped:", count=swaps_before + 1, proc=proc)
 
     # Unplug the currently active output (HEADLESS-2): input must return to HEADLESS-1.
     enters_initial_before = greet_env.log_text("greet.log").count(

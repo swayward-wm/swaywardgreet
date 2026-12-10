@@ -32,9 +32,11 @@ Without a subcommand swaywardgreet runs the greeter.
 	_greeter_ user cannot read. Exits non-zero on error.
 
 *sessions*
-	List the Wayland sessions the greeter would offer and exit: _.desktop_ files from the
-	config's _wayland-dirs_ plus _custom-session_ entries. A missing or broken config gives
-	the default _/usr/share/wayland-sessions_.
+	List the Wayland sessions the greeter would offer and exit: _.desktop_ files from
+	_session { wayland-dirs }_ plus _custom-session_ entries. When _wayland-dirs_ is omitted
+	(or the config is missing/broken), searches _<dir>/wayland-sessions_ for each entry in
+	*XDG_DATA_DIRS*, followed by _/usr/local/share/wayland-sessions_ and
+	_/usr/share/wayland-sessions_.
 
 *users*
 	List the discovered login accounts and exit. Ignores the config, including _show-users_.
@@ -86,23 +88,29 @@ Without a subcommand swaywardgreet runs the greeter.
 # KEYS
 
 *Enter*
-	Submit the password, or activate the focused control.
+	Submit the password, open or choose from the focused dropdown, confirm an inline
+	username, or press the focused power button.
 
 *Tab*, *Shift+Tab*
 	Move focus between the password field, user, session and power buttons.
 
 *Left*, *Right*, *Up*, *Down*
-	Cycle the focused user or session; move between power buttons.
+	Move inside an open dropdown (*Up*/*Down* + *Enter*), quick-cycle a closed pill
+	(*Left*/*Right*), open a dropdown (*Down*), or move between power buttons.
 
 *F2*, *F3*, *F10*
-	Cycle user, cycle session, focus the power bar. Configurable in _bindings_.
+	Focus and cycle user, focus and cycle session, focus the power bar. Configurable in
+	_bindings_.
 
 *e*
-	With the user pill focused and _allow-manual_ true, type a username. *Enter* confirms.
-	Alternatively cycle the user to _Other..._ and press *Enter*.
+	With the user pill focused and _allow-manual_ true, edit a username inline inside the
+	user pill (*Enter* or *Tab* confirms and returns focus to the password field).
+	Alternatively pick _Other..._ from the user dropdown, or cycle onto _Other..._ and
+	press *Enter*.
 
 *Escape*
-	Cancel the login in progress, username editing or a pending power confirmation.
+	Close an open dropdown; otherwise cancel the login in progress, inline username editing
+	or a pending power confirmation, and return focus to the password field.
 
 # CONFIGURATION
 
@@ -115,11 +123,25 @@ winning. See the example config for every setting.
 A missing config gives the built-in look. A config that fails to parse also gives the
 built-in look, with the error shown in a banner.
 
-_background_ with path "screenshot", _cmd[...]_ labels and _reload-cmd_ are not supported: they
-are ignored with a warning.
+_background_ with path "screenshot", _cmd[...]_ labels (such as custom _date_ commands) and
+_reload-cmd_ are not supported: they are ignored with a warning.
 
-Label variables: *$USER*, *$DISPLAY_NAME*, *$SESSION*, *$PROMPT*, *$FAIL*, *$ATTEMPTS*,
-*$LAYOUT*, *$TIME*, *$TIME12*.
+Label variables (built-in, no shell required; *$USER*, *$DISPLAY_NAME* and *$SESSION* expand
+from the currently selected user and session): *$USER*, *$DISPLAY_NAME*, *$SESSION*,
+*$PROMPT*, *$FAIL*, *$ATTEMPTS*, *$LAYOUT*, *$TIME*, *$TIME12*.
+
+_user-selector_ and _session-selector_ accept _position_, _halign_, _valign_, _min-width_,
+_font_, _color_, _background_, _rounding_, _padding_, _border-color_, _border-size_,
+_hover-border-color_, _focus-border-color_, _chevron_ (empty string hides it), _chevron-open_,
+_chevron-font_, _chevron-color_, _menu-background_, _menu-border-color_, _menu-highlight_,
+_menu-highlight-color_, _menu-rounding_, _menu-gap_ and _menu-align_ (_left_|_center_|_right_).
+
+_power_ accepts _position_, _actions_, _confirm_, _show-labels_, _size_, _padding_, _gap_,
+_margin_, _rounding_, _font_, _confirm-font_, _color_, _background_, _border-color_,
+_border-size_, _hover-color_, _hover-background_, _focus-border-color_, _confirm-color_,
+_confirm-background_ and _confirm-border-color_. Per-action blocks (_suspend_, _reboot_,
+_reboot-to-firmware_, _poweroff_) accept _command_, _confirm_, _icon_, _label_,
+_confirm-label_ and _accent_.
 
 # POWER ACTIONS
 
@@ -144,6 +166,10 @@ _greeter_ user usually needs a polkit rule; see the example 50-swaywardgreet-pow
 
 *SWAYWARDGREET_ARGS*
 	Extra arguments for swaywardgreet, read by the swaywardgreet-session wrapper only.
+
+*XDG_DATA_DIRS*
+	Colon-separated data directories searched for _wayland-sessions/*.desktop_ when
+	_session { wayland-dirs }_ is not set.
 
 *RUST_LOG*
 	Log filter.

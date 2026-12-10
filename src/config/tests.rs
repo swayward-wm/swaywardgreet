@@ -79,10 +79,7 @@ fn defaults() {
     assert_eq!(c.general.clear_input_after_ms, 10_000);
     assert!(c.user.remember_last && c.user.show_users && c.user.allow_manual);
     assert_eq!(c.user.default, None);
-    assert_eq!(
-        c.session.wayland_dirs,
-        vec![PathBuf::from("/usr/share/wayland-sessions")]
-    );
+    assert_eq!(c.session.wayland_dirs, None);
     assert_eq!(c.power.position, PowerPosition::BottomRight);
     assert_eq!(c.power.actions.len(), 4);
     assert!(!c.power.confirm);
@@ -152,6 +149,7 @@ fn spec_example() {
     let mut expected = Config::default();
     expected.user.default = c.user.default.clone();
     expected.session.default = c.session.default.clone();
+    expected.session.wayland_dirs = Some(vec![PathBuf::from("/usr/share/wayland-sessions")]);
     expected.power.overrides = c.power.overrides.clone();
     assert_eq!(c, expected);
 }
@@ -171,12 +169,43 @@ fn every_field_decodes() {
             position "top-left"
             actions "poweroff" "suspend"
             confirm true
-            reboot { command "a" "b c"; confirm false; }
+            show-labels true
+            size 96 64
+            padding 18 10
+            gap 12
+            margin 32
+            rounding 16
+            font "Sans 24"
+            confirm-font "Sans Bold 16"
+            color "#eeeeee"
+            background "#222222cc"
+            border-color "#444444"
+            border-size 2
+            hover-color "#000000"
+            hover-background "#abcdef"
+            focus-border-color "#112233"
+            confirm-color "#ffffff"
+            confirm-background "#aa0000"
+            confirm-border-color "#ff5555"
+            reboot {
+                command "a" "b c"
+                confirm false
+                icon "R"
+                label "Restart"
+                confirm-label "Restart now?"
+                accent "#336699"
+            }
         }
         bindings { cycle-user "F5"; cycle-session "F6"; focus-power "F7"; }
         user-selector {
             position 10 -20; halign "left"; valign "top"; font "Mono 9"
             color "#ff0000"; background "#00000080"; rounding 4; padding 2
+            border-color "#123456"; border-size 3
+            hover-border-color "#654321"; focus-border-color "#fedcba"
+            chevron ""; chevron-open "^"; chevron-font "Mono 8"; chevron-color "#aabbcc"
+            menu-background "#111111ee"; menu-border-color "#222222"
+            menu-highlight "#33445580"; menu-highlight-color "#ffffff"
+            menu-rounding 10; menu-gap 8; menu-align "left"; min-width 220
         }
         "##,
     )
@@ -187,8 +216,39 @@ fn every_field_decodes() {
     assert!(!c.user.remember_last && !c.user.show_users && !c.user.allow_manual);
     assert_eq!(
         c.session.wayland_dirs,
-        [PathBuf::from("/a"), PathBuf::from("/b")]
+        Some(vec![PathBuf::from("/a"), PathBuf::from("/b")])
     );
+    assert!(c.power.show_labels);
+    assert_eq!(c.power.size, (96.0, 64.0));
+    assert_eq!(c.power.padding, (18.0, 10.0));
+    assert_eq!(c.power.gap, 12.0);
+    assert_eq!(c.power.margin, 32.0);
+    assert_eq!(c.power.rounding, Some(16.0));
+    assert_eq!(c.power.font, "Sans 24");
+    assert_eq!(c.power.confirm_font, "Sans Bold 16");
+    assert_eq!(c.power.border_size, 2.0);
+    assert_eq!(c.power.icon_for(PowerActionKind::Reboot), "R");
+    assert_eq!(c.power.label_for(PowerActionKind::Reboot), "Restart");
+    assert_eq!(
+        c.power.confirm_label_for(PowerActionKind::Reboot),
+        "Restart now?"
+    );
+    assert_eq!(
+        c.power.accent_for(PowerActionKind::Reboot),
+        Color::from_rgba8_unpremul(0x33, 0x66, 0x99, 0xff)
+    );
+    assert_eq!(
+        c.power.accent_for(PowerActionKind::Suspend),
+        Color::from_rgba8_unpremul(0xab, 0xcd, 0xef, 0xff)
+    );
+    assert_eq!(c.user_selector.border_size, 3.0);
+    assert_eq!(c.user_selector.chevron, "");
+    assert_eq!(c.user_selector.chevron_open.as_deref(), Some("^"));
+    assert_eq!(c.user_selector.chevron_font.as_deref(), Some("Mono 8"));
+    assert_eq!(c.user_selector.menu_rounding, Some(10.0));
+    assert_eq!(c.user_selector.menu_gap, 8.0);
+    assert_eq!(c.user_selector.menu_align, TextAlign::Left);
+    assert_eq!(c.user_selector.min_width, 220.0);
     assert_eq!(
         c.session.custom_sessions,
         vec![

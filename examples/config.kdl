@@ -36,10 +36,12 @@ user {
 }
 
 session {
-    // Matches a .desktop file name or a custom-session id.
+    // Matches a .desktop file name (or stem) or a custom-session id.
     default "swayward"
     remember-last true
-    wayland-dirs "/usr/share/wayland-sessions"
+    // Omit to search <dir>/wayland-sessions for each entry in $XDG_DATA_DIRS,
+    // followed by /usr/local/share/wayland-sessions and /usr/share/wayland-sessions.
+    // wayland-dirs "/usr/share/wayland-sessions"
 }
 
 // An extra session that is not a .desktop file. `exec` is argv, never run through a shell.
@@ -55,9 +57,30 @@ power {
     actions "suspend" "reboot" "reboot-to-firmware" "poweroff"
     // Press twice to run.
     confirm false
+    // false shows icon glyphs; true shows text captions.
+    show-labels false
+    // Optional geometry, typography and colours (logical px):
+    // size 56 40
+    // padding 14 7
+    // gap 8
+    // margin 24
+    // rounding 20          // omit for full pill (height / 2)
+    // font "Sans 18"
+    // confirm-font "Sans Medium 12"
+    // color "#cdd6f4"
+    // background "#313244c7"
+    // border-color "#6c7086e6"
+    // border-size 1
+    // hover-color "#11111b"
+    // hover-background "#89b4fa" // omit to use each action's accent colour
+    // focus-border-color "#89b4fa"
+    // confirm-color "#11111b"
+    // confirm-background "#c92a2acc"
+    // confirm-border-color "#ff8787"
 
-    // Per-action overrides. A single argument is split on whitespace; several are argv.
+    // Per-action overrides. A single command argument is split on whitespace; several are argv.
     poweroff { confirm true; }
+    // poweroff { confirm true; icon "⏻"; label "Power off"; confirm-label "Power off?"; accent "#f38ba8"; }
     // reboot-to-firmware { command "systemctl --no-ask-password reboot --firmware-setup"; }
 }
 
@@ -72,11 +95,27 @@ user-selector {
     position 0 -180
     halign "center"
     valign "center"
+    // min-width 112
     font "Sans 13"
     rounding 12
     padding 8
     color "#cdd6f4"
     background "#313244"
+    // border-color "#6c7086e6"
+    // border-size 1
+    // hover-border-color "#bac2def0"
+    // focus-border-color "#89b4fa"
+    // chevron "▾"          // set "" to hide
+    // chevron-open "▴"
+    // chevron-font "Sans 12"
+    // chevron-color "#cdd6f4cc"
+    // menu-background "#1e1e2eee"
+    // menu-border-color "#6c7086e6"
+    // menu-highlight "#89b4fa45"
+    // menu-highlight-color "#cdd6f4"
+    // menu-rounding 12
+    // menu-gap 6
+    // menu-align "center"  // left | center | right
 }
 
 session-selector {

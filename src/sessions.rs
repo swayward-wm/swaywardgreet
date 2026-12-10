@@ -1,8 +1,42 @@
 //! Wayland `.desktop` session discovery.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Default Wayland session directories: `<dir>/wayland-sessions` for each entry
+/// in `$XDG_DATA_DIRS`, followed by `/usr/local/share/wayland-sessions` and
+/// `/usr/share/wayland-sessions` (deduplicated, preserving order).
+pub fn default_wayland_dirs() -> Vec<PathBuf> {
+    default_wayland_dirs_from(std::env::var_os("XDG_DATA_DIRS").as_deref())
+}
+
+pub fn default_wayland_dirs_from(xdg_data_dirs: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw) = xdg_data_dirs {
+        for base in std::env::split_paths(raw) {
+            if base.as_os_str().is_empty() || !base.is_absolute() {
+                continue;
+            }
+            let dir = base.join("wayland-sessions");
+            if seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for fallback in [
+        "/usr/local/share/wayland-sessions",
+        "/usr/share/wayland-sessions",
+    ] {
+        let dir = PathBuf::from(fallback);
+        if seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -455,5 +489,33 @@ mod tests {
             ["r.desktop"]
         );
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn default_wayland_dirs_respects_xdg_data_dirs_and_dedups() {
+        let none = default_wayland_dirs_from(None);
+        assert_eq!(
+            none,
+            vec![
+                PathBuf::from("/usr/local/share/wayland-sessions"),
+                PathBuf::from("/usr/share/wayland-sessions"),
+            ]
+        );
+
+        let empty = default_wayland_dirs_from(Some(OsStr::new("")));
+        assert_eq!(empty, none);
+
+        let nixos = default_wayland_dirs_from(Some(OsStr::new(
+            "/nix/store/abc-desktops/share::relative/share:/run/current-system/sw/share:/usr/share:/nix/store/abc-desktops/share",
+        )));
+        assert_eq!(
+            nixos,
+            vec![
+                PathBuf::from("/nix/store/abc-desktops/share/wayland-sessions"),
+                PathBuf::from("/run/current-system/sw/share/wayland-sessions"),
+                PathBuf::from("/usr/share/wayland-sessions"),
+                PathBuf::from("/usr/local/share/wayland-sessions"),
+            ]
+        );
     }
 }

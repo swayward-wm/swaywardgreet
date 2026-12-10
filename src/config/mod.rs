@@ -109,7 +109,9 @@ impl Default for UserConfig {
 pub struct SessionConfig {
     pub default: Option<String>,
     pub remember_last: bool,
-    pub wayland_dirs: Vec<PathBuf>,
+    /// Explicit override for session directories; `None` discovers from `$XDG_DATA_DIRS`
+    /// plus `/usr/local/share/wayland-sessions` and `/usr/share/wayland-sessions`.
+    pub wayland_dirs: Option<Vec<PathBuf>>,
     pub custom_sessions: Vec<CustomSession>,
 }
 
@@ -118,9 +120,17 @@ impl Default for SessionConfig {
         Self {
             default: None,
             remember_last: true,
-            wayland_dirs: vec![PathBuf::from("/usr/share/wayland-sessions")],
+            wayland_dirs: None,
             custom_sessions: Vec::new(),
         }
+    }
+}
+
+impl SessionConfig {
+    pub fn effective_wayland_dirs(&self) -> Vec<PathBuf> {
+        self.wayland_dirs
+            .clone()
+            .unwrap_or_else(crate::sessions::default_wayland_dirs)
     }
 }
 
@@ -178,6 +188,14 @@ pub struct PowerActionOverride {
     /// argv; never run through a shell.
     pub command: Option<Vec<String>>,
     pub confirm: Option<bool>,
+    /// Glyph / icon shown when `show-labels` is false.
+    pub icon: Option<String>,
+    /// Caption shown when `show-labels` is true.
+    pub label: Option<String>,
+    /// Caption shown while armed for confirmation.
+    pub confirm_label: Option<String>,
+    /// Accent fill colour on hover/focus (when `power.hover-background` is unset).
+    pub accent: Option<Color>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +203,43 @@ pub struct PowerConfig {
     pub position: PowerPosition,
     pub actions: Vec<PowerActionKind>,
     pub confirm: bool,
+    /// Show text captions (`label`) instead of icon glyphs (`icon`).
+    pub show_labels: bool,
+    /// Button `(width, height)` in logical px (exact for glyph buttons; minimum for
+    /// labels/confirm).
+    pub size: (f64, f64),
+    /// Horizontal and vertical padding inside caption / confirm buttons (logical px).
+    pub padding: (f64, f64),
+    /// Horizontal gap between adjacent power buttons (logical px).
+    pub gap: f64,
+    /// Margin between the power bar and viewport edges (logical px).
+    pub margin: f64,
+    /// Corner radius in logical px; `None` uses a full pill (`height / 2`).
+    pub rounding: Option<f64>,
+    /// Pango font for idle icon glyphs or labels.
+    pub font: String,
+    /// Pango font for the confirmation caption.
+    pub confirm_font: String,
+    /// Idle foreground colour.
+    pub color: Color,
+    /// Idle background fill.
+    pub background: Color,
+    /// Idle border colour.
+    pub border_color: Color,
+    /// Idle border width (logical px).
+    pub border_size: f64,
+    /// Foreground colour on hover / focus.
+    pub hover_color: Color,
+    /// Optional uniform hover/focus background; `None` uses each action's accent colour.
+    pub hover_background: Option<Color>,
+    /// Border colour when keyboard-focused.
+    pub focus_border_color: Color,
+    /// Foreground colour while armed for confirmation.
+    pub confirm_color: Color,
+    /// Background fill while armed for confirmation.
+    pub confirm_background: Color,
+    /// Border colour while armed for confirmation.
+    pub confirm_border_color: Color,
     pub overrides: HashMap<PowerActionKind, PowerActionOverride>,
 }
 
@@ -199,6 +254,24 @@ impl Default for PowerConfig {
                 PowerActionKind::Poweroff,
             ],
             confirm: false,
+            show_labels: false,
+            size: (56.0, 40.0),
+            padding: (14.0, 7.0),
+            gap: 8.0,
+            margin: 24.0,
+            rounding: None,
+            font: "Sans 18".into(),
+            confirm_font: "Sans Medium 12".into(),
+            color: Color::from_rgba8_unpremul(0xcd, 0xd6, 0xf4, 0xff),
+            background: Color::from_rgba8_unpremul(0x31, 0x32, 0x44, 0xc7),
+            border_color: Color::from_rgba8_unpremul(0x6c, 0x70, 0x86, 0xe6),
+            border_size: 1.0,
+            hover_color: Color::from_rgba8_unpremul(0x11, 0x11, 0x1b, 0xff),
+            hover_background: None,
+            focus_border_color: Color::from_rgba8_unpremul(0x89, 0xb4, 0xfa, 0xff),
+            confirm_color: Color::from_rgba8_unpremul(0x11, 0x11, 0x1b, 0xff),
+            confirm_background: Color::from_rgba8_unpremul(0xc9, 0x2a, 0x2a, 0xcc),
+            confirm_border_color: Color::from_rgba8_unpremul(0xff, 0x87, 0x87, 0xff),
             overrides: HashMap::new(),
         }
     }
@@ -211,6 +284,61 @@ impl PowerConfig {
             .get(&action)
             .and_then(|o| o.confirm)
             .unwrap_or(self.confirm)
+    }
+
+    pub fn icon_for(&self, action: PowerActionKind) -> &str {
+        if let Some(icon) = self.overrides.get(&action).and_then(|o| o.icon.as_deref()) {
+            return icon;
+        }
+        match action {
+            PowerActionKind::Suspend => "☾",
+            PowerActionKind::Reboot => "↻",
+            PowerActionKind::RebootToFirmware => "⚙",
+            PowerActionKind::Poweroff => "⏻",
+        }
+    }
+
+    pub fn label_for(&self, action: PowerActionKind) -> &str {
+        if let Some(label) = self.overrides.get(&action).and_then(|o| o.label.as_deref()) {
+            return label;
+        }
+        crate::ui::state::power_action_from_kind(action).label()
+    }
+
+    pub fn confirm_label_for(&self, action: PowerActionKind) -> &str {
+        if let Some(label) = self
+            .overrides
+            .get(&action)
+            .and_then(|o| o.confirm_label.as_deref())
+        {
+            return label;
+        }
+        crate::ui::state::power_action_from_kind(action).confirm_label()
+    }
+
+    pub fn accent_for(&self, action: PowerActionKind) -> Color {
+        if let Some(c) = self.overrides.get(&action).and_then(|o| o.accent) {
+            return c;
+        }
+        if let Some(c) = self.hover_background {
+            return c;
+        }
+        match action {
+            PowerActionKind::Poweroff => Color::from_rgba8_unpremul(0xf3, 0x8b, 0xa8, 0xff),
+            PowerActionKind::Reboot => Color::from_rgba8_unpremul(0x89, 0xb4, 0xfa, 0xff),
+            PowerActionKind::RebootToFirmware => Color::from_rgba8_unpremul(0x74, 0xc7, 0xec, 0xff),
+            PowerActionKind::Suspend => Color::from_rgba8_unpremul(0xcb, 0xa6, 0xf7, 0xff),
+        }
+    }
+
+    /// Idle display text for a button (padded glyph when `show_labels` is false so glyphs whose
+    /// ink overhangs their advance width are not clipped; caption when `show_labels` is true).
+    pub fn idle_display_text(&self, action: PowerActionKind) -> String {
+        if self.show_labels {
+            self.label_for(action).to_owned()
+        } else {
+            format!(" {} ", self.icon_for(action))
+        }
     }
 }
 
@@ -231,7 +359,7 @@ impl Default for BindingsConfig {
     }
 }
 
-/// Look of the user / session pill.
+/// Look of the user / session pill and its dropdown menu.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectorStyle {
     pub position: (f64, f64),
@@ -242,6 +370,34 @@ pub struct SelectorStyle {
     pub background: Color,
     pub rounding: f64,
     pub padding: f64,
+    pub border_color: Color,
+    pub border_size: f64,
+    pub hover_border_color: Color,
+    pub focus_border_color: Color,
+    /// Trailing dropdown chevron glyph; empty string hides the chevron.
+    pub chevron: String,
+    /// Optional glyph when the dropdown is open; `None` flips `"▾"` to `"▴"` or reuses `chevron`.
+    pub chevron_open: Option<String>,
+    /// Optional Pango font for the chevron; `None` derives from `font`.
+    pub chevron_font: Option<String>,
+    /// Optional colour for the chevron; `None` uses `color` at 80% alpha.
+    pub chevron_color: Option<Color>,
+    /// Dropdown popup background; `None` uses `background` with alpha raised to at least 0.92.
+    pub menu_background: Option<Color>,
+    /// Dropdown popup border colour; `None` uses `border_color`.
+    pub menu_border_color: Option<Color>,
+    /// Highlight fill for the hovered / active dropdown item.
+    pub menu_highlight: Color,
+    /// Foreground colour for the hovered / active dropdown item; `None` uses `color`.
+    pub menu_highlight_color: Option<Color>,
+    /// Dropdown popup corner radius; `None` uses `rounding.min(16.0)`.
+    pub menu_rounding: Option<f64>,
+    /// Logical px gap between the pill and its dropdown popup.
+    pub menu_gap: f64,
+    /// Horizontal text alignment inside dropdown menu items (`left`, `center`, `right`).
+    pub menu_align: TextAlign,
+    /// Minimum pill width in logical px (useful for uniform side-by-side layouts).
+    pub min_width: f64,
 }
 
 impl SelectorStyle {
@@ -255,7 +411,69 @@ impl SelectorStyle {
             background: Color::from_rgba8_unpremul(0, 0, 0, 0x59),
             rounding: 12.,
             padding: 8.,
+            border_color: Color::from_rgba8_unpremul(0x6c, 0x70, 0x86, 0xe6),
+            border_size: 1.0,
+            hover_border_color: Color::from_rgba8_unpremul(0xba, 0xc2, 0xde, 0xf0),
+            focus_border_color: Color::from_rgba8_unpremul(0x89, 0xb4, 0xfa, 0xff),
+            chevron: "▾".into(),
+            chevron_open: None,
+            chevron_font: None,
+            chevron_color: None,
+            menu_background: None,
+            menu_border_color: None,
+            menu_highlight: Color::from_rgba8_unpremul(0x89, 0xb4, 0xfa, 0x45),
+            menu_highlight_color: None,
+            menu_rounding: None,
+            menu_gap: 6.0,
+            menu_align: TextAlign::Center,
+            min_width: 112.0,
         }
+    }
+
+    pub fn effective_chevron(&self, open: bool) -> &str {
+        if self.chevron.is_empty() {
+            return "";
+        }
+        if open {
+            if let Some(ref c) = self.chevron_open {
+                return c.as_str();
+            }
+            if self.chevron == "▾" {
+                return "▴";
+            }
+        }
+        &self.chevron
+    }
+
+    pub fn effective_chevron_color(&self) -> Color {
+        if let Some(c) = self.chevron_color {
+            return c;
+        }
+        let mut c = self.color;
+        c.a *= 0.8;
+        c
+    }
+
+    pub fn effective_menu_background(&self) -> Color {
+        if let Some(c) = self.menu_background {
+            return c;
+        }
+        let mut c = self.background;
+        c.a = c.a.max(0.92);
+        c
+    }
+
+    pub fn effective_menu_border_color(&self) -> Color {
+        self.menu_border_color.unwrap_or(self.border_color)
+    }
+
+    pub fn effective_menu_highlight_color(&self) -> Color {
+        self.menu_highlight_color.unwrap_or(self.color)
+    }
+
+    pub fn effective_menu_rounding(&self) -> f64 {
+        self.menu_rounding
+            .unwrap_or_else(|| self.rounding.min(16.0))
     }
 
     pub fn user() -> Self {

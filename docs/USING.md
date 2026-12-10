@@ -58,22 +58,28 @@ Root nodes: `general`, `user`, `session`, `custom-session`, `power`, `bindings`,
 include "/etc/swayward/shared-look.kdl"
 ```
 
-`background { path "screenshot" }`, `cmd[...]` labels and `reload-cmd` are swaywardlock features: swaywardgreet warns and ignores them instead of failing.
+`background { path "screenshot" }`, `cmd[...]` labels (such as `cmd[update:30000] date ...`) and `reload-cmd` are swaywardlock features: swaywardgreet warns and ignores them instead of failing, because a greeter never spawns shell commands from config.
 
-Label variables: `$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`, `$FAIL`, `$ATTEMPTS`, `$LAYOUT`, `$TIME`, `$TIME12`.
+Built-in label variables (no shell required; `$USER`, `$DISPLAY_NAME`, and `$SESSION` expand from the user and session currently selected in the greeter, not environment variables): `$TIME` (24-hour clock, as shown in the screenshot), `$TIME12` (12-hour clock), `$USER`, `$DISPLAY_NAME`, `$SESSION`, `$PROMPT`, `$FAIL`, `$ATTEMPTS`, `$LAYOUT`.
+
+### Styling selectors, dropdowns and power buttons
+
+`user-selector` and `session-selector` open floating dropdown menus on click / `Enter` / `Space` / `↓` (and selecting `Other…` or pressing `e` edits a manual username inline inside the user pill, keeping the ring/input-field dedicated to authentication). They accept `position`, `halign`, `valign`, `min-width`, `font`, `color`, `background`, `rounding`, `padding`, `border-color`, `border-size`, `hover-border-color`, `focus-border-color`, `chevron` (set `""` to hide), `chevron-open`, `chevron-font`, `chevron-color`, `menu-background`, `menu-border-color`, `menu-highlight`, `menu-highlight-color`, `menu-rounding`, `menu-gap`, and `menu-align` (`"left"`, `"center"`, `"right"`).
+
+`power` accepts `position`, `actions`, `confirm`, `show-labels` (`false` shows icon glyphs; `true` shows text captions), `size <w> <h>`, `padding <x> [y]`, `gap`, `margin`, `rounding` (default: full pill), `font`, `confirm-font`, `color`, `background`, `border-color`, `border-size`, `hover-color`, `hover-background`, `focus-border-color`, `confirm-color`, `confirm-background`, `confirm-border-color`. Each action block (`suspend`, `reboot`, `reboot-to-firmware`, `poweroff`) accepts `command`, `confirm`, `icon`, `label`, `confirm-label`, and `accent`.
 
 ## Keys
 
 | Key | Action |
 |---|---|
-| `Enter` | Submit the password, or activate the focused control |
+| `Enter` | Submit the password, open/choose from the focused dropdown, confirm an inline username, or press the focused power button |
 | `Tab` / `Shift+Tab` | Move focus: password, user, session, power buttons |
-| `←` `→` / `↑` `↓` | Cycle the focused user or session; move between power buttons |
-| `F2` / `F3` / `F10` | Cycle user / cycle session / focus the power bar (`bindings { cycle-user; cycle-session; focus-power }`) |
-| `e` | With the user pill focused (`Tab` or a click), type a username when `allow-manual true`; `Enter` confirms |
-| `Esc` | Cancel the login in progress, cancel username editing or a pending power confirm, return to the password |
+| `←` `→` / `↑` `↓` | Move inside an open dropdown (`↑`/`↓` + `Enter`), quick-cycle a closed pill (`←`/`→`), or move between power buttons |
+| `F2` / `F3` / `F10` | Focus and cycle user / focus and cycle session / focus the power bar (`bindings { cycle-user; cycle-session; focus-power }`) |
+| `e` | With the user pill focused, type a username inline inside the user pill when `allow-manual true`; `Enter` or `Tab` confirms |
+| `Esc` | Close an open dropdown; otherwise cancel the login in progress, cancel inline username editing or a pending power confirm, and return to the password |
 
-A click focuses or cycles the user and session pills and presses power buttons; the scroll wheel over a pill cycles it.
+A click opens/closes the user and session dropdowns (or focuses the inline username field) and presses power buttons; the scroll wheel over a closed pill quick-cycles it.
 
 ## Power actions
 
@@ -103,7 +109,7 @@ swaywardgreet completions <SHELL>
 | `-v`, `--verbose` / `-q`, `--quiet` | More / less logging (`RUST_LOG` also works) |
 | `-V`, `--version` / `-h`, `--help` | |
 
-`validate` parses the config and its includes and reports problems. `sessions` lists the Wayland sessions the greeter would offer: `.desktop` files from `session { wayland-dirs }` plus `custom-session` entries, read from `-c`/`--config` (a missing or broken config gives the default `/usr/share/wayland-sessions`). `users` lists login accounts via NSS (UID range and shell filtered) regardless of the config, including `show-users`.
+`validate` parses the config and its includes and reports problems. `sessions` lists the Wayland sessions the greeter would offer: `.desktop` files from `session { wayland-dirs }` plus `custom-session` entries, read from `-c`/`--config` (when `wayland-dirs` is omitted, each `<dir>/wayland-sessions` from `$XDG_DATA_DIRS` is searched, followed by `/usr/local/share/wayland-sessions` and `/usr/share/wayland-sessions`). `users` lists login accounts via NSS (UID range and shell filtered) regardless of the config, including `show-users`.
 
 ## Preview
 

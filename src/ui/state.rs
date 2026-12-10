@@ -38,6 +38,22 @@ pub enum FocusTarget {
     PowerButton(usize),
 }
 
+/// Which selector currently has its dropdown popup open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropdownKind {
+    User,
+    Session,
+}
+
+/// Control currently under the pointer, used for button hover styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverTarget {
+    UserPill,
+    SessionPill,
+    DropdownItem(DropdownKind, usize),
+    PowerButton(usize),
+}
+
 /// Active mode of the text input field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -168,6 +184,9 @@ pub struct GreeterState {
     pub pending_power_confirm: Option<(usize, Instant)>,
 
     pub focus: FocusTarget,
+    pub hover: Option<HoverTarget>,
+    pub open_dropdown: Option<DropdownKind>,
+    pub dropdown_highlight: usize,
     pub input_mode: InputMode,
     password: SecretBuf,
     pub visible_buf: String,
@@ -250,13 +269,18 @@ impl GreeterState {
             .map(|&a| config.power.confirm_for(power_kind_from_action(a)))
             .collect();
 
-        // If no user is known at all and manual entry is allowed, start in ManualUsername mode.
+        // If no user is known at all and manual entry is allowed, start editing the username pill.
         let input_mode =
             if selected_user.is_none() && manual_username.is_none() && config.user.allow_manual {
                 InputMode::ManualUsername
             } else {
                 InputMode::Password
             };
+        let initial_focus = if input_mode == InputMode::ManualUsername {
+            FocusTarget::UserPill
+        } else {
+            FocusTarget::Input
+        };
 
         Self {
             users,
@@ -269,7 +293,10 @@ impl GreeterState {
             power_actions,
             power_confirm,
             pending_power_confirm: None,
-            focus: FocusTarget::Input,
+            focus: initial_focus,
+            hover: None,
+            open_dropdown: None,
+            dropdown_highlight: 0,
             input_mode,
             password: SecretBuf::new(),
             visible_buf: String::new(),
@@ -355,7 +382,72 @@ impl GreeterState {
         self.manual_username.as_deref()
     }
 
-    /// Label rendered inside the user pill.
+    /// Whether the user pill opens a dropdown of discovered accounts.
+    pub fn user_pill_has_dropdown(&self) -> bool {
+        self.show_users && !self.users.is_empty()
+    }
+
+    /// Whether the user pill is currently in inline text-editing mode.
+    pub fn user_pill_is_editing(&self) -> bool {
+        self.input_mode == InputMode::ManualUsername
+    }
+
+    /// Whether the user pill is currently showing placeholder text while editing.
+    pub fn user_pill_is_placeholder(&self) -> bool {
+        self.user_pill_is_editing() && self.visible_buf.is_empty()
+    }
+
+    /// Display text rendered inside the user pill (shows inline edit buffer + caret while editing).
+    pub fn user_pill_display(&self) -> std::borrow::Cow<'_, str> {
+        if self.user_pill_is_editing() {
+            if self.visible_buf.is_empty() {
+                std::borrow::Cow::Borrowed("Username")
+            } else {
+                std::borrow::Cow::Owned(format!("{}|", self.visible_buf))
+            }
+        } else {
+            std::borrow::Cow::Borrowed(self.user_pill_label())
+        }
+    }
+
+    /// Items shown in the dropdown popup for `kind`.
+    pub fn dropdown_items(&self, kind: DropdownKind) -> Vec<String> {
+        match kind {
+            DropdownKind::User => {
+                if !self.user_pill_has_dropdown() {
+                    return Vec::new();
+                }
+                let mut items: Vec<String> = self
+                    .users
+                    .iter()
+                    .map(|u| {
+                        if u.display_name.is_empty() {
+                            u.username.clone()
+                        } else {
+                            u.display_name.clone()
+                        }
+                    })
+                    .collect();
+                if self.allow_manual {
+                    items.push(OTHER_USER_LABEL.to_owned());
+                }
+                items
+            }
+            DropdownKind::Session => self.sessions.iter().map(|s| s.name.clone()).collect(),
+        }
+    }
+
+    /// Index of the currently active selection inside `kind`'s dropdown, if any.
+    pub fn dropdown_selected_index(&self, kind: DropdownKind) -> Option<usize> {
+        match kind {
+            DropdownKind::User => self.selected_user.or_else(|| {
+                (self.allow_manual && self.user_pill_has_dropdown()).then_some(self.users.len())
+            }),
+            DropdownKind::Session => self.selected_session,
+        }
+    }
+
+    /// Label rendered inside the user pill when not editing.
     pub fn user_pill_label(&self) -> &str {
         self.current_display_name().unwrap_or(OTHER_USER_LABEL)
     }
@@ -376,6 +468,7 @@ impl GreeterState {
     }
 
     /// Label rendered on power button `idx` (switches to `"Reboot?"` etc. while armed).
+    #[cfg(test)]
     pub fn power_button_label(&self, idx: usize) -> Option<&'static str> {
         let action = *self.power_actions.get(idx)?;
         if self.is_power_confirm_pending(idx) {
@@ -402,19 +495,17 @@ impl GreeterState {
     }
 
     /// Read-only view of authentication & input state for `swayward-ui` widgets.
+    ///
+    /// The ring / input-field is strictly for authentication (password and PAM prompts);
+    /// manual username entry happens inline inside the user pill instead.
     pub fn auth_view(&self) -> AuthView<'_> {
-        let prompt_override = match self.input_mode {
-            InputMode::ManualUsername => Some("Username"),
-            // Pass the `$PROMPT` placeholder rather than raw PAM text so `WidgetCanvas`'s
-            // template resolver substitutes it in a single pass with Pango markup escaped
-            // (preventing untrusted PAM strings from injecting `$VAR` expansion or markup).
-            InputMode::Password | InputMode::VisiblePrompt => {
-                self.prompt.as_deref().map(|_| "$PROMPT")
-            }
-        };
+        // Pass the `$PROMPT` placeholder rather than raw PAM text so `WidgetCanvas`'s
+        // template resolver substitutes it in a single pass with Pango markup escaped
+        // (preventing untrusted PAM strings from injecting `$VAR` expansion or markup).
+        let prompt_override = self.prompt.as_deref().map(|_| "$PROMPT");
         let visible_text = match self.input_mode {
-            InputMode::Password => None,
-            InputMode::VisiblePrompt | InputMode::ManualUsername => Some(self.visible_buf.as_str()),
+            InputMode::VisiblePrompt => Some(self.visible_buf.as_str()),
+            InputMode::Password | InputMode::ManualUsername => None,
         };
         AuthView {
             auth: self.auth,
@@ -549,6 +640,7 @@ impl GreeterState {
                     self.auth = AuthState::Idle;
                     self.auth_idle_at = None;
                 }
+                self.open_dropdown = None;
                 self.password.clear();
                 self.visible_buf.clear();
                 self.input_mode = if secret {
@@ -604,9 +696,11 @@ impl GreeterState {
                 self.status_banner = None;
                 self.error_banner = Some(msg);
                 self.prompt = None;
-                self.input_mode = InputMode::Password;
                 self.password.clear();
-                self.visible_buf.clear();
+                if self.input_mode != InputMode::ManualUsername {
+                    self.input_mode = InputMode::Password;
+                    self.visible_buf.clear();
+                }
                 true
             }
             GreetdEvent::Cancelled => {
@@ -616,9 +710,11 @@ impl GreeterState {
                 self.auth_idle_at = None;
                 self.clear_transient_banners();
                 self.prompt = None;
-                self.input_mode = InputMode::Password;
                 self.password.clear();
-                self.visible_buf.clear();
+                if self.input_mode != InputMode::ManualUsername {
+                    self.input_mode = InputMode::Password;
+                    self.visible_buf.clear();
+                }
                 true
             }
         }
@@ -640,10 +736,20 @@ impl GreeterState {
         // Quick keys (when not holding Ctrl/Alt/Logo, and not validating).
         if self.auth != AuthState::Validating && !mods.ctrl && !mods.alt && !mods.logo {
             if self.bindings.cycle_user == Some(keysym) {
+                if self.show_user_pill() {
+                    self.open_dropdown = None;
+                    self.focus = FocusTarget::UserPill;
+                }
                 return self.cycle_user(1);
             }
             if self.bindings.cycle_session == Some(keysym) {
-                return self.cycle_session(1);
+                let pending_user = self.leave_user_pill_edit();
+                if self.show_session_pill() {
+                    self.open_dropdown = None;
+                    self.focus = FocusTarget::SessionPill;
+                }
+                let action = self.cycle_session(1);
+                return pending_user.unwrap_or(action);
             }
             if self.bindings.focus_power == Some(keysym) {
                 return self.focus_power_bar();
@@ -655,6 +761,12 @@ impl GreeterState {
             return self.move_focus(-1);
         }
         if keysym == Keysym::Tab {
+            if self.focus == FocusTarget::UserPill && self.input_mode == InputMode::ManualUsername {
+                if !self.visible_buf.trim().is_empty() {
+                    return self.commit_manual_username();
+                }
+                self.cancel_manual_username();
+            }
             return self.move_focus(1);
         }
 
@@ -662,9 +774,14 @@ impl GreeterState {
             return UiAction::None;
         }
 
+        // If a dropdown is open, route navigation/selection keys to it regardless of focus.
+        if let Some(kind) = self.open_dropdown {
+            return self.handle_dropdown_key(kind, keysym);
+        }
+
         match self.focus {
             FocusTarget::Input => self.handle_input_key(keysym, utf8, mods, now),
-            FocusTarget::UserPill => self.handle_user_pill_key(keysym),
+            FocusTarget::UserPill => self.handle_user_pill_key(keysym, utf8, mods, now),
             FocusTarget::SessionPill => self.handle_session_pill_key(keysym),
             FocusTarget::PowerButton(idx) => self.handle_power_key(idx, keysym, now),
         }
@@ -673,30 +790,123 @@ impl GreeterState {
     /// Focus the input field directly (e.g. from a pointer click).
     pub fn focus_input(&mut self) -> UiAction {
         let had_confirm = self.pending_power_confirm.take().is_some();
+        let had_dropdown = self.open_dropdown.take().is_some();
+        let was_editing = self.input_mode == InputMode::ManualUsername;
+        let pending_user = self.leave_user_pill_edit();
         let focus_changed = self.focus != FocusTarget::Input;
         self.focus = FocusTarget::Input;
-        if focus_changed || had_confirm {
+        if let Some(action) = pending_user {
+            return action;
+        }
+        if focus_changed || had_confirm || had_dropdown || was_editing {
             UiAction::Redraw
         } else {
             UiAction::None
         }
     }
 
-    /// Activate the user pill (focus it and cycle user, or enter manual mode if `"Other..."`).
+    /// Activate the user pill: open/close user dropdown, or edit username inline when on
+    /// `"Other…"` or when there is no account list.
     pub fn activate_user_pill(&mut self) -> UiAction {
         self.pending_power_confirm = None;
         self.focus = FocusTarget::UserPill;
+        if self.user_pill_is_editing() {
+            return UiAction::Redraw;
+        }
         if self.is_on_other_slot() {
             return self.enter_manual_username();
         }
-        self.cycle_user(1)
+        if self.user_pill_has_dropdown() {
+            return self.toggle_dropdown(DropdownKind::User);
+        }
+        if self.allow_manual {
+            return self.enter_manual_username();
+        }
+        UiAction::None
     }
 
-    /// Activate the session pill (focus it and cycle session).
+    /// Activate the session pill: open/close the session dropdown menu.
     pub fn activate_session_pill(&mut self) -> UiAction {
         self.pending_power_confirm = None;
+        let pending_user = self.leave_user_pill_edit();
+        if self.sessions.is_empty() {
+            return pending_user.unwrap_or(UiAction::None);
+        }
         self.focus = FocusTarget::SessionPill;
-        self.cycle_session(1)
+        let action = self.toggle_dropdown(DropdownKind::Session);
+        pending_user.unwrap_or(action)
+    }
+
+    /// Toggle the dropdown popup for `kind`.
+    pub fn toggle_dropdown(&mut self, kind: DropdownKind) -> UiAction {
+        self.hover = None;
+        if self.open_dropdown == Some(kind) {
+            self.open_dropdown = None;
+            return UiAction::Redraw;
+        }
+        let count = self.dropdown_items(kind).len();
+        if count == 0 {
+            return UiAction::None;
+        }
+        self.open_dropdown = Some(kind);
+        self.dropdown_highlight = self
+            .dropdown_selected_index(kind)
+            .unwrap_or(0)
+            .min(count.saturating_sub(1));
+        self.focus = match kind {
+            DropdownKind::User => FocusTarget::UserPill,
+            DropdownKind::Session => FocusTarget::SessionPill,
+        };
+        UiAction::Redraw
+    }
+
+    /// Select item `idx` from an open dropdown and close the popup.
+    pub fn select_dropdown_item(&mut self, kind: DropdownKind, idx: usize) -> UiAction {
+        self.open_dropdown = None;
+        self.hover = None;
+        self.pending_power_confirm = None;
+        match kind {
+            DropdownKind::Session => {
+                if idx >= self.sessions.len() {
+                    return UiAction::Redraw;
+                }
+                self.selected_session = Some(idx);
+                self.focus = FocusTarget::Input;
+                UiAction::Redraw
+            }
+            DropdownKind::User => {
+                let n_users = if self.show_users { self.users.len() } else { 0 };
+                if idx < n_users {
+                    let had_active_pam =
+                        self.awaiting_prompt_answer || self.auth == AuthState::Validating;
+                    let changed = self.selected_user != Some(idx) || self.manual_username.is_some();
+                    self.selected_user = Some(idx);
+                    self.manual_username = None;
+                    self.previous_user_before_manual = None;
+                    self.visible_buf.clear();
+                    self.input_mode = InputMode::Password;
+                    self.focus = FocusTarget::Input;
+                    if changed || had_active_pam {
+                        self.password.clear();
+                        self.clear_at = None;
+                        self.pending_eager_prefill = false;
+                        self.awaiting_prompt_answer = false;
+                        self.clear_transient_banners();
+                        self.prompt = None;
+                        self.auth = AuthState::Idle;
+                        self.auth_idle_at = None;
+                        return UiAction::UserChanged {
+                            username: self.users[idx].username.clone(),
+                        };
+                    }
+                    UiAction::Redraw
+                } else if idx == n_users && self.allow_manual {
+                    self.enter_manual_username()
+                } else {
+                    UiAction::Redraw
+                }
+            }
+        }
     }
 
     /// Cycle the user selection by `delta` (`+1` forward, `-1` backward).
@@ -709,6 +919,9 @@ impl GreeterState {
 
         let n_users = if self.show_users { self.users.len() } else { 0 };
         if n_users == 0 {
+            if self.user_pill_is_editing() {
+                return UiAction::None;
+            }
             if self.allow_manual {
                 return self.enter_manual_username();
             }
@@ -794,6 +1007,9 @@ impl GreeterState {
         let Some(&action) = self.power_actions.get(idx) else {
             return UiAction::None;
         };
+        self.open_dropdown = None;
+        self.hover = None;
+        let _ = self.leave_user_pill_edit();
         self.focus = FocusTarget::PowerButton(idx);
 
         let needs_confirm = self.power_confirm.get(idx).copied().unwrap_or(false);
@@ -813,26 +1029,41 @@ impl GreeterState {
         UiAction::Redraw
     }
 
-    /// Clear any armed inline power confirmation (e.g. pointer click outside controls).
+    /// Clear any armed inline power confirmation or open dropdown (e.g. pointer click outside
+    /// controls).
     pub fn clear_pending_power_confirm(&mut self) -> UiAction {
-        if self.pending_power_confirm.take().is_some() {
+        let mut changed = self.pending_power_confirm.take().is_some();
+        if self.open_dropdown.take().is_some() {
+            changed = true;
+        }
+        if self.input_mode == InputMode::ManualUsername {
+            if !self.visible_buf.trim().is_empty() {
+                return self.commit_manual_username();
+            }
+            self.cancel_manual_username();
+            self.focus = FocusTarget::Input;
+            changed = true;
+        }
+        if changed {
             UiAction::Redraw
         } else {
             UiAction::None
         }
     }
 
-    /// Enter `ManualUsername` editing mode on the input field.
+    /// Enter `ManualUsername` editing mode inline inside the user pill.
     pub fn enter_manual_username(&mut self) -> UiAction {
         if !self.allow_manual {
             return UiAction::None;
         }
         self.pending_power_confirm = None;
+        self.open_dropdown = None;
         // Preserve any snapshot already taken when cycling onto `"Other..."`.
         if self.current_username().is_some() {
             self.previous_user_before_manual =
                 Some((self.selected_user, self.manual_username.clone()));
         }
+        self.selected_user = None;
         self.password.clear();
         self.clear_at = None;
         self.clear_transient_banners();
@@ -844,13 +1075,62 @@ impl GreeterState {
         self.auth_idle_at = None;
         self.visible_buf = self.manual_username.clone().unwrap_or_default();
         self.input_mode = InputMode::ManualUsername;
-        self.focus = FocusTarget::Input;
+        self.focus = FocusTarget::UserPill;
         self.input_state = InputState::Idle;
         if had_active_pam {
             UiAction::CancelAuth
         } else {
             UiAction::Redraw
         }
+    }
+
+    fn commit_manual_username(&mut self) -> UiAction {
+        let trimmed = self.visible_buf.trim().to_owned();
+        if trimmed.is_empty() {
+            return UiAction::None;
+        }
+        self.selected_user = None;
+        self.manual_username = Some(trimmed.clone());
+        self.previous_user_before_manual = None;
+        self.visible_buf.clear();
+        self.password.clear();
+        self.input_mode = InputMode::Password;
+        self.focus = FocusTarget::Input;
+        self.input_state = InputState::Idle;
+        self.input_idle_at = None;
+        self.clear_at = None;
+        UiAction::UserChanged { username: trimmed }
+    }
+
+    fn leave_user_pill_edit(&mut self) -> Option<UiAction> {
+        if self.input_mode != InputMode::ManualUsername {
+            return None;
+        }
+        if !self.visible_buf.trim().is_empty() {
+            let trimmed = self.visible_buf.trim().to_owned();
+            self.selected_user = None;
+            self.manual_username = Some(trimmed.clone());
+            self.previous_user_before_manual = None;
+            self.visible_buf.clear();
+            self.password.clear();
+            self.input_mode = InputMode::Password;
+            self.input_state = InputState::Idle;
+            self.input_idle_at = None;
+            self.clear_at = None;
+            Some(UiAction::UserChanged { username: trimmed })
+        } else {
+            self.cancel_manual_username();
+            None
+        }
+    }
+
+    fn cancel_manual_username(&mut self) {
+        if let Some((prev_idx, prev_manual)) = self.previous_user_before_manual.take() {
+            self.selected_user = prev_idx;
+            self.manual_username = prev_manual;
+        }
+        self.visible_buf.clear();
+        self.input_mode = InputMode::Password;
     }
 
     fn is_on_other_slot(&self) -> bool {
@@ -861,14 +1141,16 @@ impl GreeterState {
         if self.power_actions.is_empty() {
             return UiAction::None;
         }
+        let pending_user = self.leave_user_pill_edit();
         self.pending_power_confirm = None;
+        self.open_dropdown = None;
         self.focus = match self.focus {
             FocusTarget::PowerButton(i) => {
                 FocusTarget::PowerButton((i + 1) % self.power_actions.len())
             }
             _ => FocusTarget::PowerButton(0),
         };
-        UiAction::Redraw
+        pending_user.unwrap_or(UiAction::Redraw)
     }
 
     fn move_focus(&mut self, delta: i32) -> UiAction {
@@ -876,28 +1158,28 @@ impl GreeterState {
         if targets.is_empty() {
             return UiAction::None;
         }
+        let pending_user = self.leave_user_pill_edit();
         self.pending_power_confirm = None;
+        self.open_dropdown = None;
         let current = targets.iter().position(|&t| t == self.focus).unwrap_or(0);
         let step = delta.rem_euclid(targets.len() as i32) as usize;
         self.focus = targets[(current + step) % targets.len()];
-        UiAction::Redraw
+        pending_user.unwrap_or(UiAction::Redraw)
     }
 
     fn handle_escape(&mut self, now: Instant) -> UiAction {
+        // First Escape closes an open dropdown without disturbing password entry.
+        if self.open_dropdown.take().is_some() {
+            return UiAction::Redraw;
+        }
+
         self.pending_power_confirm = None;
         self.focus = FocusTarget::Input;
 
         let was_in_flight = self.auth == AuthState::Validating || self.awaiting_prompt_answer;
 
         if self.input_mode == InputMode::ManualUsername || self.is_on_other_slot() {
-            if let Some((prev_idx, prev_manual)) = self.previous_user_before_manual.take() {
-                self.selected_user = prev_idx;
-                self.manual_username = prev_manual;
-            }
-            self.visible_buf.clear();
-            if self.current_username().is_some() {
-                self.input_mode = InputMode::Password;
-            }
+            self.cancel_manual_username();
         }
 
         self.password.clear();
@@ -961,16 +1243,72 @@ impl GreeterState {
         UiAction::Redraw
     }
 
-    fn handle_user_pill_key(&mut self, keysym: Keysym) -> UiAction {
+    fn handle_dropdown_key(&mut self, kind: DropdownKind, keysym: Keysym) -> UiAction {
+        let count = self.dropdown_items(kind).len();
+        if count == 0 {
+            self.open_dropdown = None;
+            return UiAction::Redraw;
+        }
         match keysym {
-            Keysym::Left | Keysym::Up => self.cycle_user(-1),
-            Keysym::Right | Keysym::Down => self.cycle_user(1),
+            Keysym::Up | Keysym::Left => {
+                self.dropdown_highlight = (self.dropdown_highlight + count - 1) % count;
+                UiAction::Redraw
+            }
+            Keysym::Down | Keysym::Right => {
+                self.dropdown_highlight = (self.dropdown_highlight + 1) % count;
+                UiAction::Redraw
+            }
             Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                if self.is_on_other_slot() {
-                    self.enter_manual_username()
-                } else {
-                    self.cycle_user(1)
+                self.select_dropdown_item(kind, self.dropdown_highlight)
+            }
+            _ => UiAction::None,
+        }
+    }
+
+    fn handle_user_pill_key(
+        &mut self,
+        keysym: Keysym,
+        utf8: Option<&str>,
+        mods: KeyModifiers,
+        now: Instant,
+    ) -> UiAction {
+        if self.input_mode == InputMode::ManualUsername {
+            return match keysym {
+                Keysym::Return | Keysym::KP_Enter => self.commit_manual_username(),
+                Keysym::j | Keysym::m if mods.ctrl => self.commit_manual_username(),
+                Keysym::BackSpace | Keysym::Delete if mods.ctrl => {
+                    self.visible_buf.clear();
+                    UiAction::Redraw
                 }
+                Keysym::c | Keysym::u | Keysym::a if mods.ctrl => {
+                    self.visible_buf.clear();
+                    UiAction::Redraw
+                }
+                Keysym::BackSpace | Keysym::Delete => {
+                    self.visible_buf.pop();
+                    UiAction::Redraw
+                }
+                _ => {
+                    let Some(text) =
+                        utf8.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                    else {
+                        return UiAction::None;
+                    };
+                    if self.visible_buf.len() + text.len() > MAX_VISIBLE_INPUT_BYTES {
+                        return UiAction::None;
+                    }
+                    self.visible_buf.push_str(text);
+                    self.clear_at = Some(now + self.clear_after);
+                    UiAction::Redraw
+                }
+            };
+        }
+
+        match keysym {
+            Keysym::Left => self.cycle_user(-1),
+            Keysym::Right => self.cycle_user(1),
+            Keysym::Up | Keysym::Down | Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                self.activate_user_pill()
             }
             Keysym::e | Keysym::E if self.allow_manual => self.enter_manual_username(),
             _ => UiAction::None,
@@ -979,9 +1317,10 @@ impl GreeterState {
 
     fn handle_session_pill_key(&mut self, keysym: Keysym) -> UiAction {
         match keysym {
-            Keysym::Left | Keysym::Up => self.cycle_session(-1),
-            Keysym::Right | Keysym::Down | Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                self.cycle_session(1)
+            Keysym::Left => self.cycle_session(-1),
+            Keysym::Right => self.cycle_session(1),
+            Keysym::Up | Keysym::Down | Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                self.activate_session_pill()
             }
             _ => UiAction::None,
         }
@@ -1011,23 +1350,6 @@ impl GreeterState {
     }
 
     fn submit_input(&mut self) -> UiAction {
-        if self.input_mode == InputMode::ManualUsername {
-            let trimmed = self.visible_buf.trim().to_owned();
-            if trimmed.is_empty() {
-                return UiAction::None;
-            }
-            self.selected_user = None;
-            self.manual_username = Some(trimmed.clone());
-            self.previous_user_before_manual = None;
-            self.visible_buf.clear();
-            self.password.clear();
-            self.input_mode = InputMode::Password;
-            self.input_state = InputState::Idle;
-            self.input_idle_at = None;
-            self.clear_at = None;
-            return UiAction::UserChanged { username: trimmed };
-        }
-
         let Some(session) = self.current_session().filter(|s| !s.cmd.is_empty()) else {
             self.error_banner = Some("No Wayland sessions available".to_owned());
             return UiAction::Redraw;
@@ -1094,8 +1416,8 @@ impl GreeterState {
     fn clear_active_buffer(&mut self, _now: Instant) {
         self.clear_transient_banners();
         match self.input_mode {
-            InputMode::Password => self.password.clear(),
-            InputMode::VisiblePrompt | InputMode::ManualUsername => self.visible_buf.clear(),
+            InputMode::Password | InputMode::ManualUsername => self.password.clear(),
+            InputMode::VisiblePrompt => self.visible_buf.clear(),
         }
         self.input_state = InputState::Clear;
         self.clear_at = None;
@@ -1104,11 +1426,11 @@ impl GreeterState {
     fn pop_char(&mut self, now: Instant) {
         self.clear_transient_banners();
         let empty = match self.input_mode {
-            InputMode::Password => {
+            InputMode::Password | InputMode::ManualUsername => {
                 self.password.pop_char();
                 self.password.is_empty()
             }
-            InputMode::VisiblePrompt | InputMode::ManualUsername => {
+            InputMode::VisiblePrompt => {
                 self.visible_buf.pop();
                 self.visible_buf.is_empty()
             }
@@ -1126,8 +1448,8 @@ impl GreeterState {
 
     fn push_text(&mut self, text: &str, now: Instant) -> bool {
         let accepted = match self.input_mode {
-            InputMode::Password => self.password.push_str(text),
-            InputMode::VisiblePrompt | InputMode::ManualUsername => {
+            InputMode::Password | InputMode::ManualUsername => self.password.push_str(text),
+            InputMode::VisiblePrompt => {
                 if self.visible_buf.len() + text.len() <= MAX_VISIBLE_INPUT_BYTES {
                     self.visible_buf.push_str(text);
                     true
@@ -1312,38 +1634,45 @@ mod tests {
 
         assert_eq!(st.current_username(), Some("alice"));
         st.focus = FocusTarget::UserPill;
-        // Press 'e' on UserPill to enter ManualUsername mode.
+        // Press 'e' on UserPill to enter ManualUsername mode inline inside UserPill (ring
+        // untouched).
         assert!(matches!(
             st.on_key(Keysym::e, Some("e"), none, now),
             UiAction::Redraw
         ));
-        assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.focus, FocusTarget::UserPill);
         assert_eq!(st.input_mode, InputMode::ManualUsername);
-        assert_eq!(st.auth_view().visible_text, Some(""));
-        assert_eq!(st.auth_view().prompt_override, Some("Username"));
+        assert!(st.user_pill_is_editing());
+        assert_eq!(st.user_pill_display(), "Username");
+        assert_eq!(st.auth_view().visible_text, None);
+        assert_eq!(st.auth_view().prompt_override, None);
+        assert!(!st.auth_view().focused);
 
-        // Type "charlie"
+        // Type "charlie" directly into the user pill.
         for ch in "charlie".chars() {
             let s = ch.to_string();
             st.on_key(Keysym::from(ch as u32), Some(&s), none, now);
         }
-        assert_eq!(st.auth_view().visible_text, Some("charlie"));
-
-        // Esc cancels and restores previous user ("alice").
-        st.on_key(Keysym::Escape, None, none, now);
-        assert_eq!(st.input_mode, InputMode::Password);
-        assert_eq!(st.current_username(), Some("alice"));
+        assert_eq!(st.user_pill_display(), "charlie|");
         assert_eq!(st.auth_view().visible_text, None);
 
-        // Now navigate to "Other..." and press Enter to enter manual mode, type "dave", Enter
-        // confirms.
-        st.focus = FocusTarget::UserPill;
-        st.on_key(Keysym::Right, None, none, now); // bob
-        st.on_key(Keysym::Right, None, none, now); // Other...
-        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
-        st.on_key(Keysym::Return, None, none, now);
-        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        // Esc cancels and restores previous user ("alice") and returns focus to the password ring.
+        st.on_key(Keysym::Escape, None, none, now);
+        assert_eq!(st.input_mode, InputMode::Password);
         assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.current_username(), Some("alice"));
+
+        // Open User dropdown, navigate to "Other...", press Enter -> inline edit in UserPill,
+        // type "dave", Enter confirms and focuses the password ring.
+        st.focus = FocusTarget::UserPill;
+        st.on_key(Keysym::Return, None, none, now); // opens dropdown (highlight = 0: alice)
+        assert_eq!(st.open_dropdown, Some(DropdownKind::User));
+        st.on_key(Keysym::Down, None, none, now); // bob
+        st.on_key(Keysym::Down, None, none, now); // Other...
+        st.on_key(Keysym::Return, None, none, now); // enters ManualUsername in UserPill
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        assert_eq!(st.focus, FocusTarget::UserPill);
 
         for ch in "dave".chars() {
             let s = ch.to_string();
@@ -1354,6 +1683,7 @@ mod tests {
             other => panic!("expected UserChanged, got {other:?}"),
         }
         assert_eq!(st.input_mode, InputMode::Password);
+        assert_eq!(st.focus, FocusTarget::Input);
         assert_eq!(st.current_username(), Some("dave"));
         assert_eq!(st.user_pill_label(), "dave");
         assert_eq!(st.auth_view().visible_text, None);
@@ -1716,20 +2046,21 @@ mod tests {
         let now = Instant::now();
         let none = KeyModifiers::default();
 
-        // alice -> bob -> Other... -> Enter (ManualUsername) -> Esc => restores bob!
+        // alice -> bob -> open dropdown -> Other... -> ManualUsername -> Esc => restores bob!
         st.focus = FocusTarget::UserPill;
         st.on_key(Keysym::Right, None, none, now); // bob
         assert_eq!(st.current_username(), Some("bob"));
-        st.on_key(Keysym::Right, None, none, now); // Other...
-        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        st.on_key(Keysym::Return, None, none, now); // open dropdown (highlight = 1: bob)
+        st.on_key(Keysym::Down, None, none, now); // highlight = 2: Other...
         st.on_key(Keysym::Return, None, none, now); // ManualUsername
         assert_eq!(st.input_mode, InputMode::ManualUsername);
+        assert_eq!(st.focus, FocusTarget::UserPill);
 
         st.on_key(Keysym::Escape, None, none, now);
         assert_eq!(st.input_mode, InputMode::Password);
         assert_eq!(st.current_username(), Some("bob"));
 
-        // Also: bob -> Other... -> Esc (without pressing Enter) => restores bob!
+        // Also: bob -> Other... via cycling -> Esc => restores bob!
         st.focus = FocusTarget::UserPill;
         st.on_key(Keysym::Right, None, none, now); // Other...
         assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
@@ -1789,5 +2120,135 @@ mod tests {
             st.resolve_template("<b>$DISPLAY_NAME</b> ($SESSION) $FAIL", (12, 0)),
             "<b>Alice &lt;admin&gt; &amp; co</b> (Sway &amp; &lt;Way&gt;) &lt;err&gt;&amp;bad"
         );
+    }
+
+    #[test]
+    fn leaving_user_pill_edit_never_leaks_password_into_username() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Path 1: enter manual username, type "dave", pick a session -> ring focused, mode is
+        // Password.
+        st.enter_manual_username();
+        for ch in "dave".chars() {
+            let s = ch.to_string();
+            st.on_key(Keysym::from(ch as u32), Some(&s), none, now);
+        }
+        assert!(matches!(
+            st.activate_session_pill(),
+            UiAction::UserChanged { ref username } if username == "dave"
+        ));
+        assert_eq!(st.input_mode, InputMode::Password);
+        st.select_dropdown_item(DropdownKind::Session, 1);
+        assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.input_mode, InputMode::Password);
+        st.on_key(Keysym::p, Some("p"), none, now);
+        st.on_key(Keysym::w, Some("w"), none, now);
+        assert_eq!(st.password_len(), 2);
+        assert_eq!(st.current_username(), Some("dave"));
+        assert!(st.visible_buf.is_empty());
+
+        // Path 2: re-edit manual username, clear with Ctrl+U, type "eve", Shift+Tab back to Input
+        // -> committed, mode is Password.
+        st.enter_manual_username();
+        st.on_key(
+            Keysym::u,
+            None,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            now,
+        );
+        for ch in "eve".chars() {
+            let s = ch.to_string();
+            st.on_key(Keysym::from(ch as u32), Some(&s), none, now);
+        }
+        assert!(matches!(
+            st.on_key(Keysym::Tab, None, shift, now),
+            UiAction::UserChanged { ref username } if username == "eve"
+        ));
+        assert_eq!(st.focus, FocusTarget::Input);
+        assert_eq!(st.input_mode, InputMode::Password);
+        st.on_key(Keysym::s, Some("s"), none, now);
+        assert_eq!(st.password_len(), 1);
+        assert!(st.visible_buf.is_empty());
+
+        // Path 3: no users discovered, click ring -> leaves ManualUsername so typing stays secret.
+        let mut cfg = Config::default();
+        cfg.user.show_users = false;
+        cfg.user.allow_manual = true;
+        let mut st_empty = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![],
+            vec![session("swayward.desktop", "Swayward", "swayward")],
+            vec![],
+            None,
+        );
+        assert_eq!(st_empty.focus, FocusTarget::UserPill);
+        assert_eq!(st_empty.input_mode, InputMode::ManualUsername);
+        st_empty.focus_input();
+        assert_eq!(st_empty.focus, FocusTarget::Input);
+        assert_eq!(st_empty.input_mode, InputMode::Password);
+        st_empty.on_key(Keysym::x, Some("x"), none, now);
+        assert_eq!(st_empty.password_len(), 1);
+        assert!(st_empty.visible_buf.is_empty());
+    }
+
+    #[test]
+    fn cancelled_greetd_event_preserves_inline_username_edit() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // Simulate an active PAM prompt when the user chooses "Other...".
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "Password:".into(),
+            },
+            now,
+        );
+        assert!(matches!(st.enter_manual_username(), UiAction::CancelAuth));
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        st.on_key(Keysym::d, Some("d"), none, now);
+
+        // Worker replies Cancelled: must NOT terminate inline username editing or wipe visible_buf.
+        st.on_greetd_event(GreetdEvent::Cancelled, now);
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        assert_eq!(st.visible_buf, "d");
+    }
+
+    #[test]
+    fn prompt_and_power_button_close_open_dropdown() {
+        let mut st = base_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+
+        // Prompt closes open dropdown so password typing works immediately.
+        st.toggle_dropdown(DropdownKind::Session);
+        assert_eq!(st.open_dropdown, Some(DropdownKind::Session));
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: true,
+                message: "Password:".into(),
+            },
+            now,
+        );
+        assert_eq!(st.open_dropdown, None);
+        st.on_key(Keysym::a, Some("a"), none, now);
+        assert_eq!(st.password_len(), 1);
+
+        // Clicking a power button closes an open dropdown.
+        st.toggle_dropdown(DropdownKind::Session);
+        assert_eq!(st.open_dropdown, Some(DropdownKind::Session));
+        st.activate_power_button(1, now);
+        assert_eq!(st.open_dropdown, None);
     }
 }

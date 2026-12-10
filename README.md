@@ -21,7 +21,7 @@ swaywardgreet is for people who want the login screen to be the lock screen's tw
 ## What it is not
 
 - **Not a display manager.** greetd owns sessions and PAM; swaywardgreet speaks its IPC on `$GREETD_SOCK` and nothing else. There is no setuid code, and no shell command from the config runs before login.
-- **Not a lock screen.** That is [swaywardlock](https://github.com/swayward-wm/swaywardlock). Image wallpapers (`background { path "/etc/swayward/wallpaper.jpg"; blur { ... }; }`) work the same in both; only lock-screen-only features (`background { path "screenshot" }`, `cmd[...]` labels and `reload-cmd`) are warned about and ignored.
+- **Not a lock screen.** That is [swaywardlock](https://github.com/swayward-wm/swaywardlock). Image wallpapers and built-in labels (`$TIME`, `$USER`, `$SESSION`, ...) work in both; lock-screen-only features (`screenshot` backgrounds, `cmd[...]` shell labels and `reload-cmd`) are warned about and ignored.
 - **Not for X11 sessions.** Wayland sessions only.
 
 ## Try it
