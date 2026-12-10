@@ -21,10 +21,16 @@ if [ -n "$want_version" ]; then
 fi
 
 # The session wrapper must be installed and executable at /usr/libexec/swaywardgreet-session.
+# Fedora's brp-mangle-shebangs rewrites #!/bin/sh to #!/usr/bin/sh, so verify the shebang
+# separately and compare the script body byte for byte.
 [ -x /usr/libexec/swaywardgreet-session ] \
     || fail "/usr/libexec/swaywardgreet-session is missing or not executable"
-cmp /usr/libexec/swaywardgreet-session contrib/swaywardgreet-session \
-    || fail "/usr/libexec/swaywardgreet-session differs from contrib/swaywardgreet-session"
+head -n 1 /usr/libexec/swaywardgreet-session | grep -qE '^#!/(usr/)?bin/sh$' \
+    || fail "/usr/libexec/swaywardgreet-session has unexpected shebang"
+cmp <(tail -n +2 /usr/libexec/swaywardgreet-session) <(tail -n +2 contrib/swaywardgreet-session) \
+    || fail "/usr/libexec/swaywardgreet-session body differs from contrib/swaywardgreet-session"
+sh -n /usr/libexec/swaywardgreet-session \
+    || fail "/usr/libexec/swaywardgreet-session failed sh -n syntax check"
 
 # Shipped KDL greeter examples must validate cleanly, and every file in examples/ must ship.
 doc=/usr/share/doc/swaywardgreet
