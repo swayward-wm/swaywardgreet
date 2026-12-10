@@ -29,7 +29,9 @@ swaywardgreet is for people who want the login screen to be the lock screen's tw
 Preview your layout in a window without logging out (reloads on save, mock greetd, dry-run power buttons):
 
 ```sh
-swaywardgreet --preview -c examples/config.kdl
+swaywardgreet --preview
+# or with the shipped example:
+swaywardgreet --preview -c /usr/share/doc/swaywardgreet/examples/config.kdl
 ```
 
 ## More

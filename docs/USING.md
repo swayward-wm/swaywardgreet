@@ -1,22 +1,67 @@
 # Using swaywardgreet
 
+[Back to the README](../README.md).
+
+Packages install this guide at `/usr/share/doc/swaywardgreet/docs/USING.md`; the binary tarball
+has `docs/USING.md` beside its README.
+
 ## Install
 
-Build with Nix (`nix build`) or Cargo (`cargo build --release`; needs cairo, pango, EGL, libxkbcommon and wayland development files). The Nix package installs the binary, completions, the man page, `$out/libexec/swaywardgreet-session` and the examples under `share/doc/swaywardgreet/`.
+Prebuilt x86_64 packages are on the [release page](https://github.com/swayward-wm/swaywardgreet/releases):
+
+| File | For |
+|---|---|
+| `swaywardgreet_VERSION_amd64.deb` | Ubuntu 24.04 |
+| `swaywardgreet-VERSION-fedora44-x86_64.rpm` | Fedora 44 |
+| `swaywardgreet-VERSION-fedora45-x86_64.rpm` | Fedora 45 |
+| `swaywardgreet-VERSION-arch-x86_64.pkg.tar.zst` | Arch |
+| `swaywardgreet-VERSION-ubuntu24.04-x86_64.tar.gz` | prebuilt binaries, with a `.sha256` |
+| `swaywardgreet-VERSION-vendored-dependencies.tar.xz` | the Rust dependencies, for building offline |
+
+The release workflow installs and verifies the Ubuntu package on a fresh Ubuntu 24.04 runner and
+the Fedora and Arch packages in clean containers before drafting the release (`swaywardgreet --version`,
+`swaywardgreet validate` on the shipped examples, `/usr/libexec/swaywardgreet-session`, the man page
+and shell completions). The tarball is an Ubuntu 24.04 build, not a generic Linux build; see its
+`RUNTIME.txt` for the runtime libraries.
+
+```sh
+sudo dnf install ./swaywardgreet-VERSION-fedora44-x86_64.rpm       # Fedora 44
+sudo dnf install ./swaywardgreet-VERSION-fedora45-x86_64.rpm       # Fedora 45
+sudo pacman -U swaywardgreet-VERSION-arch-x86_64.pkg.tar.zst       # Arch
+sudo apt install ./swaywardgreet_VERSION_amd64.deb                 # Ubuntu 24.04
+```
+
+All packages install `/usr/bin/swaywardgreet`, `/usr/libexec/swaywardgreet-session`,
+`swaywardgreet(1)` (`man swaywardgreet`), bash/zsh/fish completions, and the examples under
+`/usr/share/doc/swaywardgreet/examples`.
+
+### Building from source and Nix
+
+To build locally:
+
+- **Cargo:** `cargo build --release` (needs cairo, pango, EGL, libxkbcommon and wayland
+  development files; `scdoc` builds the man page from `docs/swaywardgreet.1.scd`). You can also
+  build distro packages locally with `contrib/PKGBUILD` (`SWAYWARDGREET_LOCAL=1 makepkg -si`),
+  `swaywardgreet.spec.rpkg` (`rpkg local`), or `contrib/build-deb VERSION`.
+- **Nix:** `nix build` (or `nix profile add github:swayward-wm/swaywardgreet#swaywardgreet`). On
+  NixOS, follow your system's `nixpkgs` on the flake input so `swaywardgreet` links against the
+  same `glibc` as `/run/opengl-driver`. The flake installs the binary, completions, man page,
+  `$out/libexec/swaywardgreet-session`, and examples under `share/doc/swaywardgreet/`.
 
 ### Set up with greetd and swayward
 
-1. Create the files (examples are in [`examples/`](../examples/)):
+1. Copy the example config files from `/usr/share/doc/swaywardgreet/examples/` (or [`examples/`](../examples/) in a source checkout):
 
    | Example | Install as |
    |---|---|
    | `config.kdl` | `/etc/swaywardgreet/config.kdl` |
    | `swayward.kdl` | `/etc/swaywardgreet/swayward.kdl` (locked-down compositor config) |
    | `shared-look.kdl` | `/etc/swayward/shared-look.kdl` |
-   | `contrib/swaywardgreet-session` | `/usr/libexec/swaywardgreet-session` (mode 755) |
    | `greetd-config.toml` | `/etc/greetd/config.toml` |
    | `50-swaywardgreet-power.rules` | `/etc/polkit-1/rules.d/50-swaywardgreet-power.rules` |
    | `swaywardgreet.tmpfiles.conf` | `/usr/lib/tmpfiles.d/swaywardgreet.conf` |
+
+   (If you built with Cargo instead of installing a package, also install `contrib/swaywardgreet-session` as `/usr/libexec/swaywardgreet-session` with mode 755.)
 
    `examples/config.kdl` includes `shared-look.kdl` by a relative path so it validates in the source tree. After copying it to `/etc/swaywardgreet/`, point the include at the installed file:
 
