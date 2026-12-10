@@ -67,7 +67,8 @@ if [ "$mode" != --slow ]; then
     step completions-bash check_completions bash
     step completions-zsh check_completions zsh
     step man check_man
-    step shellcheck shellcheck contrib/swaywardgreet-session contrib/gate
+    step release-consistency ./contrib/test-release-consistency
+    step shellcheck shellcheck contrib/swaywardgreet-session contrib/gate contrib/build-deb contrib/verify-installed contrib/test-release-consistency
     if command -v swayward >/dev/null 2>&1; then
         step swayward-validate swayward validate -c examples/swayward.kdl
     else

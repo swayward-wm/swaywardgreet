@@ -3,3 +3,8 @@ result
 .direnv/
 __pycache__/
 .pytest_cache/
+contrib/src/
+contrib/pkg/
+*.deb
+*.rpm
+*.pkg.tar.zst

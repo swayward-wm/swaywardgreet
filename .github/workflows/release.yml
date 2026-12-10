@@ -1,76 +1,349 @@
-name: Release
+name: Prepare release
+
+# Drafts a release; it never publishes one. Running it (tagging, dispatching, and
+# publishing the draft) stays with a human. Modelled on swayward's and
+# swaywardlock's release workflow: same job names, same file names, same checks,
+# trimmed to what swaywardgreet ships.
+#
+# Dispatch it from the tag: the validate job fails unless GITHUB_REF is
+# refs/tags/swaywardgreet-v<version>.
 
 on:
-  push:
-    tags:
-      - 'swaywardgreet-v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Public version, without the leading v'
+        required: true
 
-permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 
 jobs:
-  release:
-    name: build & publish release
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  validate:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v6
         with:
-          key: stable-${{ hashFiles('flake.lock') }}
-
-      - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/swaywardgreet-v')
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          ver="$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"/\1/')"
-          if [ "$tag" != "swaywardgreet-v$ver" ]; then
-            echo "Tag $tag does not match Cargo.toml version $ver" >&2
-            exit 1
-          fi
-
-      - name: Run full gate (fast + headless sway e2e)
-        run: nix develop -c contrib/gate
-
-      - name: Build release binary & bundle
-        run: |
-          ver="$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"/\1/')"
-          nix develop -c cargo build --release
-          stage="swaywardgreet-${ver}-x86_64-linux"
-          mkdir -p "dist/${stage}/bin" "dist/${stage}/libexec" "dist/${stage}/share/man/man1" \
-            "dist/${stage}/share/bash-completion/completions" \
-            "dist/${stage}/share/zsh/site-functions" \
-            "dist/${stage}/share/fish/vendor_completions.d" \
-            "dist/${stage}/share/doc/swaywardgreet"
-          install -Dm755 target/release/swaywardgreet "dist/${stage}/bin/swaywardgreet"
-          install -Dm755 contrib/swaywardgreet-session "dist/${stage}/libexec/swaywardgreet-session"
-          nix develop -c scdoc < docs/swaywardgreet.1.scd > "dist/${stage}/share/man/man1/swaywardgreet.1"
-          target/release/swaywardgreet completions bash > "dist/${stage}/share/bash-completion/completions/swaywardgreet"
-          target/release/swaywardgreet completions zsh > "dist/${stage}/share/zsh/site-functions/_swaywardgreet"
-          target/release/swaywardgreet completions fish > "dist/${stage}/share/fish/vendor_completions.d/swaywardgreet.fish"
-          cp -r examples "dist/${stage}/share/doc/swaywardgreet/"
-          install -m644 README.md LICENSE "dist/${stage}/share/doc/swaywardgreet/"
-          tar -C dist -cJf "dist/${stage}.tar.xz" "${stage}"
-          (cd dist && sha256sum "${stage}.tar.xz" > SHA256SUMS)
-          ls -lh dist/
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/swaywardgreet-v')
+          show-progress: false
+      - name: Validate release metadata
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.event.inputs.version }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          prerelease_flag=""
-          case "$tag" in
-            *-alpha*|*-beta*|*-rc*) prerelease_flag="--prerelease" ;;
-          esac
-          gh release create "$tag" dist/*.tar.xz dist/SHA256SUMS \
-            --title "$tag" \
-            --generate-notes \
-            $prerelease_flag
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          test "$GITHUB_REF" = "refs/tags/swaywardgreet-v$VERSION"
+          ./contrib/check-release-consistency "swaywardgreet-v$VERSION"
+
+  build-ubuntu:
+    needs: validate
+    # Ubuntu 24.04 is the oldest runner worth building on: glibc is forward
+    # compatible only, so the build machine's glibc becomes every user's floor.
+    # swaywardgreet links glibc, pango, cairo, glib and libxkbcommon
+    # dynamically and dlopens libwayland-client, libwayland-egl and libEGL, so
+    # this artifact targets Ubuntu 24.04 and its derivatives, the same
+    # statement swayward and swaywardlock make. Other distributions get their
+    # own package below, or build from source.
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y curl gcc clang pkg-config scdoc python3 \
+            libwayland-dev libxkbcommon-dev \
+            libegl1-mesa-dev libgbm-dev libgl1-mesa-dri \
+            libpango1.0-dev libcairo2-dev libglib2.0-dev fonts-liberation
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Create vendored dependencies archive
+        run: |
+          mkdir .cargo
+          cargo vendor --locked > .cargo/config.toml
+          tar cJf swaywardgreet-${{ github.event.inputs.version }}-vendored-dependencies.tar.xz vendor .cargo
+
+      - name: Build
+        run: cargo build --frozen --release
+
+      - name: Test
+        run: cargo test --frozen --release -- --nocapture
+
+      - name: Stage the binary tarball
+        run: |
+          set -eux
+          version=${{ github.event.inputs.version }}
+          stage=swaywardgreet-$version-ubuntu24.04-x86_64
+          mkdir -p "$stage"/{bin,libexec,share}
+
+          install -Dm755 target/release/swaywardgreet "$stage/bin/swaywardgreet"
+          install -Dm755 contrib/swaywardgreet-session "$stage/libexec/swaywardgreet-session"
+
+          scdoc < docs/swaywardgreet.1.scd > "$stage/share/swaywardgreet.1"
+          install -Dm644 -t "$stage/share/examples" examples/*
+          install -Dm644 LICENSE "$stage/LICENSE"
+
+          {
+            echo "swaywardgreet $version, x86_64, dynamically linked against the system libraries."
+            echo
+            echo "Minimum glibc: $(objdump -T target/release/swaywardgreet |
+              grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)"
+            echo
+            echo "Built on Ubuntu 24.04. TARGETS UBUNTU 24.04 AND ITS DERIVATIVES."
+            echo "On other distributions use the package for it, or build from source."
+            echo
+            echo "This build is not self-contained. On Ubuntu 24.04:"
+            echo
+            echo "  apt install libxkbcommon0 libpango-1.0-0 libpangocairo-1.0-0 \\"
+            echo "              libcairo2 libglib2.0-0t64 libwayland-client0 libwayland-egl1 \\"
+            echo "              libegl1 libgl1-mesa-dri"
+            echo
+            echo "Install libexec/swaywardgreet-session as /usr/libexec/swaywardgreet-session."
+            echo "The man page is share/swaywardgreet.1; the examples are in share/examples."
+            echo "The Ubuntu .deb does all of this for you."
+          } > "$stage/RUNTIME.txt"
+          install -Dm644 README.md "$stage/README.md"
+          install -Dm644 docs/USING.md "$stage/docs/USING.md"
+          install -Dm644 -t "$stage/docs/screenshots" docs/screenshots/*.webp
+          # The tarball omits design documents; point those links at the exact tag.
+          python3 - "$stage" "$version" <<'PY'
+          import pathlib
+          import sys
+
+          stage = pathlib.Path(sys.argv[1])
+          base = f"https://github.com/swayward-wm/swaywardgreet/blob/swaywardgreet-v{sys.argv[2]}/docs/specs/"
+          for name, prefix in (("README.md", "docs/specs/"), ("docs/USING.md", "specs/")):
+              path = stage / name
+              path.write_text(path.read_text().replace(f"]({prefix}", f"]({base}"))
+          PY
+          echo "Usage and setup reference: docs/USING.md; design links go to the tag online." >> "$stage/RUNTIME.txt"
+
+          tar czf "$stage.tar.gz" "$stage"
+          sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
+
+      - name: Build Debian package
+        run: ./contrib/build-deb '${{ github.event.inputs.version }}'
+
+      - name: Upload Ubuntu artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-artifacts
+          path: |
+            swaywardgreet-${{ github.event.inputs.version }}-vendored-dependencies.tar.xz
+            swaywardgreet-${{ github.event.inputs.version }}-ubuntu24.04-x86_64.tar.gz
+            swaywardgreet-${{ github.event.inputs.version }}-ubuntu24.04-x86_64.tar.gz.sha256
+            swaywardgreet_${{ github.event.inputs.version }}_amd64.deb
+          if-no-files-found: error
+
+  verify-ubuntu:
+    needs: build-ubuntu
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ubuntu-artifacts
+          path: artifact
+      - name: Verify tarball checksum
+        working-directory: artifact
+        run: sha256sum -c swaywardgreet-${{ github.event.inputs.version }}-ubuntu24.04-x86_64.tar.gz.sha256
+      - name: Install the Debian package
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ./artifact/swaywardgreet_${{ github.event.inputs.version }}_amd64.deb
+      - name: Execute the installed package
+        run: ./contrib/verify-installed ${{ github.event.inputs.version }}
+      - name: Execute the tarball
+        run: |
+          tar xzf artifact/swaywardgreet-${{ github.event.inputs.version }}-ubuntu24.04-x86_64.tar.gz
+          stage=./swaywardgreet-${{ github.event.inputs.version }}-ubuntu24.04-x86_64
+          "$stage/bin/swaywardgreet" --version
+          cmp "$stage/libexec/swaywardgreet-session" contrib/swaywardgreet-session
+          test -s "$stage/docs/USING.md"
+          for shot in docs/screenshots/*.webp; do
+            cmp "$stage/$shot" "$shot"
+          done
+
+  build-rpm:
+    needs: validate
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # Fedora supports two releases at a time. Build for both, so a package
+        # never targets an end-of-life release.
+        fedora: [44, 45]
+    container: fedora:${{ matrix.fedora }}
+    steps:
+      - name: Install RPM tooling
+        run: dnf install -y rpkg rpm-build dnf-plugins-core git-core
+      - name: Build RPM
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+          FEDORA_RELEASE: ${{ matrix.fedora }}
+        run: |
+          repo=/tmp/swaywardgreet-rpm-source
+          git clone --no-checkout \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$repo"
+          git -C "$repo" fetch --depth=1 origin "$GITHUB_SHA"
+          git -C "$repo" checkout --detach FETCH_HEAD
+          cd "$repo"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+
+          path = pathlib.Path("swaywardgreet.spec.rpkg")
+          text = path.read_text()
+          version = subprocess.check_output(
+              ["./contrib/package-version", "rpm", os.environ["RELEASE_VERSION"]],
+              text=True,
+          ).strip()
+          old = "%global version {{{ git_dir_version }}}"
+          assert old in text
+          path.write_text(text.replace(old, f"%global version {version}", 1))
+          PY
+          spec=$(rpkg --path "$repo" spec --spec swaywardgreet.spec.rpkg | sed -n 's/^Wrote: //p')
+          test -f "$spec"
+          dnf builddep -y "$spec"
+          mkdir -p "$RUNNER_TEMP/rpm"
+          rpkg --path "$repo" local --spec swaywardgreet.spec.rpkg --nocheck \
+            --outdir "$RUNNER_TEMP/rpm"
+          rpm=$(find "$RUNNER_TEMP/rpm" -name 'swaywardgreet-*.x86_64.rpm' \
+            ! -name '*-debuginfo-*' -print -quit)
+          test -n "$rpm"
+          cp "$rpm" \
+            "$GITHUB_WORKSPACE/swaywardgreet-$RELEASE_VERSION-fedora$FEDORA_RELEASE-x86_64.rpm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpm-artifact-fedora${{ matrix.fedora }}
+          path: swaywardgreet-${{ github.event.inputs.version }}-fedora${{ matrix.fedora }}-x86_64.rpm
+          if-no-files-found: error
+
+  verify-rpm:
+    needs: build-rpm
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        fedora: [44, 45]
+    container: fedora:${{ matrix.fedora }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpm-artifact-fedora${{ matrix.fedora }}
+          path: artifact
+      - name: Install RPM
+        # The fedora container image sets tsflags=nodocs, which would leave out
+        # the examples and the man page that the checks below look for.
+        run: dnf install -y --setopt=install_weak_deps=False --setopt=tsflags= artifact/*.rpm diffutils python3
+      - name: Execute the installed package
+        run: ./contrib/verify-installed ${{ github.event.inputs.version }}
+
+  build-arch:
+    needs: validate
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+      options: --init
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --needed --noconfirm base-devel namcap cargo git scdoc \
+            cairo glib2 libxkbcommon mesa pango wayland ttf-liberation
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - name: Build and lint Arch package
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          pkg_version=$(./contrib/package-version arch "$RELEASE_VERSION")
+          git archive --format=tar.gz \
+            --prefix="swaywardgreet-swaywardgreet-v$RELEASE_VERSION/" HEAD \
+            > "contrib/swaywardgreet-$pkg_version.tar.gz"
+          python3 - "$pkg_version" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path("contrib/PKGBUILD")
+          text = path.read_text()
+          text, pkgver_count = re.subn(
+              r"^pkgver=\S+$", f"pkgver={sys.argv[1]}", text,
+              count=1, flags=re.MULTILINE,
+          )
+          text, tagver_count = re.subn(
+              r"^_tagver=\S+$", f"_tagver={os.environ['RELEASE_VERSION']}", text,
+              count=1, flags=re.MULTILINE,
+          )
+          assert pkgver_count == tagver_count == 1
+          source = 'source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/swaywardgreet-v$_tagver.tar.gz")'
+          assert source in text
+          path.write_text(text.replace(source, 'source=("$pkgname-$pkgver.tar.gz")', 1))
+          PY
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- bash -lc \
+            "cd '$GITHUB_WORKSPACE/contrib' && makepkg --nodeps --noconfirm"
+          package=$(find contrib -maxdepth 1 -name 'swaywardgreet-*.pkg.tar.zst' \
+            ! -name '*-debug-*' -print -quit)
+          test -n "$package"
+          namcap_output=$(namcap contrib/PKGBUILD "$package" || true)
+          printf '%s\n' "$namcap_output"
+          if grep -q ' E:' <<<"$namcap_output"; then exit 1; fi
+          cp "$package" "swaywardgreet-$RELEASE_VERSION-arch-x86_64.pkg.tar.zst"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-artifact
+          path: swaywardgreet-${{ github.event.inputs.version }}-arch-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  verify-arch:
+    needs: build-arch
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-artifact
+          path: artifact
+      - name: Install Arch package
+        run: |
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Sy --noconfirm
+          pacman -S --needed --noconfirm diffutils python
+          pacman -U --noconfirm artifact/*.pkg.tar.zst
+      - name: Execute the installed package
+        run: ./contrib/verify-installed ${{ github.event.inputs.version }}
+
+  draft-release:
+    needs: [verify-ubuntu, verify-rpm, verify-arch]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          tag_name: swaywardgreet-v${{ github.event.inputs.version }}
+          files: release-files/*
+          fail_on_unmatched_files: true

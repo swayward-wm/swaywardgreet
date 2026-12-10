@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Check an INSTALLED swaywardgreet package, as the release workflow's verify jobs do after
+# installing the .deb on a fresh Ubuntu GitHub runner or the .rpm / Arch package in a clean
+# container. Run it from a checkout of the release tag.
+#
+#   contrib/verify-installed [VERSION]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+want_version=${1:-}
+fail() { echo "verify-installed: FAIL $*" >&2; exit 1; }
+
+command -v cmp > /dev/null || fail "cmp is not installed (diffutils)"
+command -v swaywardgreet > /dev/null || fail "swaywardgreet is not on PATH"
+
+reported=$(swaywardgreet --version)
+echo "$reported"
+if [ -n "$want_version" ]; then
+    [ "$reported" = "swaywardgreet $want_version" ] \
+        || fail "--version printed '$reported'; expected 'swaywardgreet $want_version'"
+fi
+
+# The session wrapper must be installed and executable at /usr/libexec/swaywardgreet-session.
+[ -x /usr/libexec/swaywardgreet-session ] \
+    || fail "/usr/libexec/swaywardgreet-session is missing or not executable"
+cmp /usr/libexec/swaywardgreet-session contrib/swaywardgreet-session \
+    || fail "/usr/libexec/swaywardgreet-session differs from contrib/swaywardgreet-session"
+
+# Shipped KDL greeter examples must validate cleanly, and every file in examples/ must ship.
+doc=/usr/share/doc/swaywardgreet
+shopt -s nullglob
+swaywardgreet validate -c "$doc/examples/config.kdl" || fail "validate rejected examples/config.kdl"
+swaywardgreet validate -c "$doc/examples/shared-look.kdl" || fail "validate rejected examples/shared-look.kdl"
+for example in examples/*; do
+    cmp "$example" "$doc/examples/$(basename "$example")" || fail "$example is not shipped as is"
+done
+
+# The docs, screenshot, and design spec must ship byte for byte.
+cmp README.md "$doc/README.md" || fail "README.md is not shipped as is"
+cmp docs/USING.md "$doc/docs/USING.md" || fail "docs/USING.md is not shipped as is"
+for shot in docs/screenshots/*.webp; do
+    cmp "$shot" "$doc/$shot" || fail "$shot is not shipped as is"
+done
+for spec in docs/specs/*.md; do
+    cmp "$spec" "$doc/$spec" || fail "$spec link is missing or changed"
+done
+
+# The man page and shell completions are installed.
+man=(/usr/share/man/man1/swaywardgreet.1*)
+[ "${#man[@]}" -gt 0 ] || fail "no man page"
+python3 - "${man[@]}" <<'PY' || fail "invalid man page"
+import gzip
+from pathlib import Path
+import re
+import sys
+
+for name in sys.argv[1:]:
+    path = Path(name)
+    try:
+        data = gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
+        text = data.decode("utf-8")
+        if not re.search(r'^\.TH\s+"?swaywardgreet"?\s+"?1"?(?:\s|$)', text, re.M | re.I):
+            raise ValueError("missing swaywardgreet(1) title")
+        for section in ("NAME", "SYNOPSIS", "DESCRIPTION"):
+            if not re.search(r'^\.SH\s+"?' + section + r'"?\s*$', text, re.M):
+                raise ValueError("missing " + section + " section")
+    except (OSError, EOFError, UnicodeError, ValueError) as error:
+        print(f"{path}: {error}", file=sys.stderr)
+        sys.exit(1)
+PY
+
+# Debian uses vendor-completions; Arch and Fedora use site-functions.
+zsh=(/usr/share/zsh/vendor-completions/_swaywardgreet \
+    /usr/share/zsh/site-functions/_swaywardgreet)
+[ -s "${zsh[0]}" ] || [ -s "${zsh[1]}" ] \
+    || fail "no nonempty zsh completion at ${zsh[*]}"
+completions=(/usr/share/bash-completion/completions/swaywardgreet \
+    /usr/share/fish/vendor_completions.d/swaywardgreet.fish)
+for file in "${completions[@]}"; do
+    [ -s "$file" ] || fail "missing $file"
+done
+swaywardgreet completions bash > /dev/null || fail "completions bash failed"
+
+echo "verify-installed: ok"

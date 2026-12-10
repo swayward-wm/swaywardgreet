@@ -28,8 +28,10 @@ xkbcommon = { version = "0.9", default-features = false }
 zeroize = "1"
 
 [profile.release]
-panic = "abort"
+debug = "line-tables-only"
+overflow-checks = true
 lto = "thin"
+panic = "abort"
 
 [profile.dev]
 panic = "abort"

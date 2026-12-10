@@ -168,7 +168,7 @@ _greeter_ user usually needs a polkit rule; see the example 50-swaywardgreet-pow
 	Extra arguments for swaywardgreet, read by the swaywardgreet-session wrapper only.
 
 *XDG_DATA_DIRS*
-	Colon-separated data directories searched for _wayland-sessions/*.desktop_ when
+	Colon-separated data directories searched for _wayland-sessions/\*.desktop_ when
 	_session { wayland-dirs }_ is not set.
 
 *RUST_LOG*

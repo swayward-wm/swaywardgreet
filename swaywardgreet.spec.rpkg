@@ -1,0 +1,133 @@
+%bcond_without check
+
+%global cargo_install_lib 0
+
+# We want panic backtraces to work without installing the debuginfo package,
+# so we leave the debuginfo in the main binary.
+%global debug_package %{nil}
+%global __strip /bin/true
+
+# To reduce the file size, do some convincing of rust-srpm-macros
+# to leave alone the chosen debug settings from Cargo.toml.
+%global rustflags_debuginfo please-remove-me
+%global build_rustflags %{shrink:
+  -Copt-level=%rustflags_opt_level
+  -Ccodegen-units=%rustflags_codegen_units
+  -Cstrip=none
+  %{expr:0%{?_include_frame_pointers} && ("%{_arch}" != "ppc64le" && "%{_arch}" != "s390x" && "%{_arch}" != "i386") ? "-Cforce-frame-pointers=yes" : ""}
+  -Clink-arg=-Wl,-z,relro
+  -Clink-arg=-Wl,-z,now
+  %[0%{?_package_note_status} ? "-Clink-arg=%_package_note_flags" : ""]
+  --cap-lints=warn
+}
+
+%global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
+
+# The release workflow replaces this line with the version being released (rpm spelling, from
+# contrib/package-version) before it builds, and Source below packs the exact tagged commit, so
+# a release build is the tag's tree. contrib/check-release-consistency checks the line is intact.
+%global version {{{ git_dir_version }}}
+
+Name:           swaywardgreet
+Version:        %{version}
+Release:        1%{?dist}
+Summary:        Wayland greeter for greetd in the swayward-wm family
+
+SourceLicense:  GPL-3.0-or-later
+
+# The license of the statically linked crates, from
+#   cargo tree --locked --edges=no-build,no-dev,no-proc-macro --target=all --prefix=none --format '{l}'
+License:        ((MIT OR Apache-2.0) AND Unicode-3.0) AND (0BSD OR MIT OR Apache-2.0) AND Apache-2.0 AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR MIT OR Unlicense) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND BSD-3-Clause AND (BSD-3-Clause OR Apache-2.0) AND (BSD-3-Clause OR MIT) AND GPL-3.0-only AND GPL-3.0-or-later AND ISC AND MIT AND (MIT OR Apache-2.0 OR LGPL-2.1-or-later) AND (MIT OR Apache-2.0 OR Zlib) AND (Unlicense OR MIT) AND (Zlib OR Apache-2.0 OR MIT)
+
+URL:            https://github.com/swayward-wm/swaywardgreet
+VCS:            {{{ git_dir_vcs }}}
+Source:         {{{ git_dir_pack }}}
+
+BuildRequires:  cargo-rpm-macros >= 26
+BuildRequires:  pkgconfig(pango)
+BuildRequires:  pkgconfig(cairo)
+BuildRequires:  pkgconfig(cairo-gobject)
+BuildRequires:  pkgconfig(glib-2.0)
+BuildRequires:  wayland-devel
+BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  mesa-libEGL-devel
+BuildRequires:  scdoc
+# %check draws text; the unit tests that measure it need a font to load.
+BuildRequires:  liberation-sans-fonts
+
+Requires:       mesa-dri-drivers
+Requires:       mesa-libEGL
+
+# Loaded through dlopen (wayland-backend and wayland-egl), so rpm does not find them
+Requires:       libwayland-client
+Requires:       libwayland-egl
+
+Suggests:       greetd
+
+%description
+swaywardgreet is a graphical Wayland greeter for greetd that shares the
+renderer and KDL visual config syntax of swaywardlock: blurred wallpapers,
+animated password ring, labels, images, shapes, user/session dropdowns and
+inline-confirmed power actions.
+
+It installs /usr/libexec/swaywardgreet-session for running inside a locked-down
+greeter compositor such as swayward, sway or niri.
+
+%prep
+{{{ git_dir_setup_macro }}}
+
+%cargo_prep -N
+
+# We're doing an online build.
+sed -i 's/^offline = true$//' .cargo/config.toml
+
+# Final step in leaving alone our debug settings.
+sed -i 's/.*please-remove-me$//' .cargo/config.toml
+
+%build
+%cargo_build
+
+scdoc < docs/swaywardgreet.1.scd > swaywardgreet.1
+
+target/rpm/swaywardgreet completions bash > ./swaywardgreet
+target/rpm/swaywardgreet completions fish > ./swaywardgreet.fish
+target/rpm/swaywardgreet completions zsh > ./_swaywardgreet
+
+%install
+%cargo_install
+
+install -Dm755 ./contrib/swaywardgreet-session %{buildroot}%{_libexecdir}/swaywardgreet-session
+
+install -Dm644 swaywardgreet.1 %{buildroot}%{_mandir}/man1/swaywardgreet.1
+
+install -Dm644 -t %{buildroot}%{bash_completions_dir} ./swaywardgreet
+install -Dm644 -t %{buildroot}%{fish_completions_dir} ./swaywardgreet.fish
+install -Dm644 -t %{buildroot}%{zsh_completions_dir} ./_swaywardgreet
+
+install -Dm644 docs/USING.md %{buildroot}%{_docdir}/%{name}/docs/USING.md
+install -Dm644 -t %{buildroot}%{_docdir}/%{name}/docs/screenshots docs/screenshots/*.webp
+# Keep repository links as well as the man page's existing specs path.
+ln -s ../specs %{buildroot}%{_docdir}/%{name}/docs/specs
+
+%if %{with check}
+%check
+# The headless-sway end-to-end suite (tests/e2e) needs a compositor, so run
+# the Rust tests only.
+%cargo_test
+%endif
+
+%files
+%license LICENSE
+%doc README.md
+%doc %{_docdir}/%{name}/docs
+%doc examples
+%doc docs/specs
+%{_bindir}/swaywardgreet
+%{_libexecdir}/swaywardgreet-session
+%{_mandir}/man1/swaywardgreet.1*
+%{bash_completions_dir}/swaywardgreet
+%{fish_completions_dir}/swaywardgreet.fish
+%{zsh_completions_dir}/_swaywardgreet
+
+%changelog
+{{{ git_dir_changelog }}}

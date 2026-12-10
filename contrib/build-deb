@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Build a .deb from an already-built release binary.
+#
+# This is deliberately a plain dpkg-deb build rather than a debhelper source
+# package. swaywardgreet is not in Debian and is not seeking to be yet; the goal
+# is an installable artefact for Ubuntu users, produced by the release workflow
+# that already builds on ubuntu-24.04.
+#
+# UBUNTU 24.04 ONLY. The binary links the glibc and the pango, cairo and glib
+# sonames Ubuntu 24.04 ships. Other releases and Debian are not tested.
+# See the rationale block in .github/workflows/release.yml.
+#
+# Usage: contrib/build-deb <version> [output-dir]
+#   Expects target/release/swaywardgreet to exist and scdoc installed (the man
+#   page is compiled here).
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+version=${1:?usage: build-deb <version> [output-dir]}
+version=${version#v}
+deb_version=$(./contrib/package-version debian "$version")
+outdir=${2:-.}
+
+arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)
+pkgdir=$(mktemp -d)
+trap 'rm -rf "$pkgdir"' EXIT
+
+if [ ! -x target/release/swaywardgreet ]; then
+    echo "build-deb: target/release/swaywardgreet is missing; cargo build --release first" >&2
+    exit 1
+fi
+
+install -Dm755 target/release/swaywardgreet "$pkgdir/usr/bin/swaywardgreet"
+install -Dm755 contrib/swaywardgreet-session "$pkgdir/usr/libexec/swaywardgreet-session"
+
+mkdir -p "$pkgdir/usr/share/man/man1"
+scdoc < docs/swaywardgreet.1.scd > "$pkgdir/usr/share/man/man1/swaywardgreet.1"
+gzip -9n "$pkgdir/usr/share/man/man1/swaywardgreet.1"
+
+# The completion scripts come from the binary itself, which handles
+# `completions` before it reads any config.
+completions() {
+    ./target/release/swaywardgreet completions "$1" > "$2"
+    chmod 644 "$2"
+}
+install -dm755 "$pkgdir/usr/share/bash-completion/completions" \
+    "$pkgdir/usr/share/fish/vendor_completions.d" \
+    "$pkgdir/usr/share/zsh/vendor-completions"
+completions bash "$pkgdir/usr/share/bash-completion/completions/swaywardgreet"
+completions fish "$pkgdir/usr/share/fish/vendor_completions.d/swaywardgreet.fish"
+completions zsh "$pkgdir/usr/share/zsh/vendor-completions/_swaywardgreet"
+
+# Examples, usage guide, screenshot and design spec.
+install -Dm644 -t "$pkgdir/usr/share/doc/swaywardgreet/examples" examples/*
+install -Dm644 -t "$pkgdir/usr/share/doc/swaywardgreet/specs" docs/specs/*.md
+install -Dm644 README.md "$pkgdir/usr/share/doc/swaywardgreet/README.md"
+install -Dm644 docs/USING.md "$pkgdir/usr/share/doc/swaywardgreet/docs/USING.md"
+install -Dm644 -t "$pkgdir/usr/share/doc/swaywardgreet/docs/screenshots" docs/screenshots/*.webp
+ln -s ../specs "$pkgdir/usr/share/doc/swaywardgreet/docs/specs"
+install -Dm644 LICENSE "$pkgdir/usr/share/doc/swaywardgreet/copyright"
+
+# Runtime dependencies are the libraries the binary actually links, resolved
+# from the build machine rather than guessed. Anything dlopened at runtime
+# (mesa drivers, libwayland-client, libwayland-egl) has to be listed by hand,
+# because dpkg-shlibdeps cannot see it.
+shlibdeps=""
+if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+    ctldir=$(mktemp -d)
+    mkdir -p "$ctldir/debian"
+    printf 'Source: swaywardgreet\n\nPackage: swaywardgreet\nArchitecture: any\n' \
+        > "$ctldir/debian/control"
+    if (cd "$ctldir" && dpkg-shlibdeps -O --ignore-missing-info \
+            "$pkgdir/usr/bin/swaywardgreet" 2>/dev/null) > "$ctldir/deps"; then
+        shlibdeps=$(sed 's/^shlibs:Depends=//' "$ctldir/deps")
+    fi
+    if [ -n "$shlibdeps" ]; then
+        shlibdeps="$shlibdeps, libwayland-client0, libwayland-egl1, libegl1"
+    fi
+    rm -rf "$ctldir"
+fi
+
+# Fall back to the minimum set if shlibdeps was unavailable, so the package is
+# still installable rather than silently dependency-free.
+if [ -z "$shlibdeps" ]; then
+    shlibdeps="libc6, libxkbcommon0, libpango-1.0-0, libpangocairo-1.0-0, libcairo2, libglib2.0-0t64, libwayland-client0, libwayland-egl1, libegl1"
+fi
+
+mkdir -p "$pkgdir/DEBIAN"
+cat > "$pkgdir/DEBIAN/control" <<CONTROL
+Package: swaywardgreet
+Version: $deb_version
+Section: x11
+Priority: optional
+Architecture: $arch
+Maintainer: Martin Trojer <martin.trojer@gmail.com>
+Depends: $shlibdeps, libgl1-mesa-dri
+Suggests: greetd
+Homepage: https://github.com/swayward-wm/swaywardgreet
+Description: Wayland greeter for greetd in the swayward-wm family
+ swaywardgreet is a graphical Wayland greeter for greetd that shares the
+ renderer and KDL visual config syntax of swaywardlock: blurred wallpapers,
+ animated password ring, labels, images, shapes, user/session dropdowns and
+ inline-confirmed power actions.
+ .
+ Includes /usr/libexec/swaywardgreet-session for running inside a locked-down
+ greeter compositor such as swayward, sway or niri.
+CONTROL
+
+deb="$outdir/swaywardgreet_${version}_${arch}.deb"
+dpkg-deb --build --root-owner-group "$pkgdir" "$deb" >/dev/null
+echo "$deb"

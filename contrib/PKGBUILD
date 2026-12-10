@@ -1,0 +1,122 @@
+# Maintainer: Martin Trojer <martin.trojer@gmail.com>
+#
+# Reference PKGBUILD, in the style of swayward's and swaywardlock's. Two modes:
+#
+# - Release (the default): downloads the tag tarball swaywardgreet-v$_tagver from GitHub, which
+#   unpacks to <repo>-<tag>/ (swaywardgreet-swaywardgreet-v$_tagver/; GitHub drops only a leading
+#   "v" of the tag). The release workflow's build-arch job rewrites pkgver and _tagver for the
+#   version being released, packs `git archive HEAD` under that same top directory as the tarball
+#   and swaps source= for that local file (the only change), then builds and lints the package
+#   with namcap. contrib/check-release-consistency keeps pkgver, _tagver and the source line in
+#   step with Cargo.toml.
+# - Development: SWAYWARDGREET_LOCAL=1 builds the checkout this file sits in (contrib/..), not a
+#   download. Run makepkg in this directory of a git checkout.
+
+pkgname=swaywardgreet
+pkgver=26.10.0beta1
+_tagver=26.10.0-beta.1
+pkgrel=1
+pkgdesc="Wayland greeter for greetd in the swayward-wm family"
+arch=('x86_64' 'aarch64')
+url="https://github.com/swayward-wm/swaywardgreet"
+license=('GPL-3.0-or-later')
+
+depends=(
+  'cairo'
+  'glib2'
+  'libxkbcommon'
+  'mesa'          # libEGL, loaded at run time through dlopen
+  'pango'
+  # Not linked at build time (wayland-backend and wayland-egl dlopen
+  # libwayland-client.so.0 and libwayland-egl.so.1), so namcap may call it
+  # unneeded. It is required at runtime.
+  'wayland'
+)
+
+optdepends=(
+  'greetd: login daemon that launches swaywardgreet'
+  'swayward: compositor for the greeter session'
+)
+
+makedepends=(
+  'cargo'
+  'scdoc'
+)
+
+# check() draws text, and the unit tests that measure it need a font to load.
+checkdepends=(
+  'ttf-liberation'
+)
+
+# Release mode downloads the tag tarball. The release workflow rewrites this line, so keep it as
+# it is (contrib/check-release-consistency matches it exactly).
+if [ -n "${SWAYWARDGREET_LOCAL:-}" ]; then
+  source=()
+  sha256sums=()
+else
+  source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/swaywardgreet-v$_tagver.tar.gz")
+  sha256sums=('SKIP')
+fi
+if [ -n "${SWAYWARDGREET_LOCAL:-}" ]; then
+  _root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
+fi
+_tree() {
+  # GitHub's tag tarball unpacks to <repo>-<tag>; the repository and the package are both
+  # swaywardgreet. contrib/test-release-consistency keeps the release workflow's archive prefix equal.
+  echo "${_root:-$srcdir/$pkgname-$pkgname-v$_tagver}"
+}
+
+prepare() {
+  cd "$(_tree)"
+  [ -f Cargo.toml ] || { echo "no swaywardgreet tree at $PWD (SWAYWARDGREET_LOCAL=1: run makepkg from contrib/ in a checkout)" >&2; return 1; }
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_tree)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release
+
+  scdoc < docs/swaywardgreet.1.scd > "$srcdir/swaywardgreet.1"
+
+  "$srcdir/target/release/swaywardgreet" completions bash > "$srcdir/swaywardgreet.bash"
+  "$srcdir/target/release/swaywardgreet" completions fish > "$srcdir/swaywardgreet.fish"
+  "$srcdir/target/release/swaywardgreet" completions zsh > "$srcdir/_swaywardgreet"
+}
+
+check() {
+  cd "$(_tree)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  # The headless-sway end-to-end suite (tests/e2e) needs a compositor,
+  # so run the Rust tests only.
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$(_tree)"
+
+  install -Dm755 "$srcdir/target/release/swaywardgreet" "$pkgdir/usr/bin/swaywardgreet"
+  install -Dm755 contrib/swaywardgreet-session "$pkgdir/usr/libexec/swaywardgreet-session"
+
+  install -Dm644 "$srcdir/swaywardgreet.1" "$pkgdir/usr/share/man/man1/swaywardgreet.1"
+  gzip -9n "$pkgdir/usr/share/man/man1/swaywardgreet.1"
+
+  install -Dm644 "$srcdir/swaywardgreet.bash" \
+    "$pkgdir/usr/share/bash-completion/completions/swaywardgreet"
+  install -Dm644 "$srcdir/swaywardgreet.fish" \
+    "$pkgdir/usr/share/fish/vendor_completions.d/swaywardgreet.fish"
+  install -Dm644 "$srcdir/_swaywardgreet" \
+    "$pkgdir/usr/share/zsh/site-functions/_swaywardgreet"
+
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/examples" examples/*
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/specs" docs/specs/*.md
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 docs/USING.md "$pkgdir/usr/share/doc/$pkgname/docs/USING.md"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs/screenshots" docs/screenshots/*.webp
+  ln -s ../specs "$pkgdir/usr/share/doc/$pkgname/docs/specs"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
