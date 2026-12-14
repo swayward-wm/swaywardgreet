@@ -1,6 +1,6 @@
 [package]
 name = "swaywardgreet"
-version = "26.10.0-beta.1"
+version = "26.10.0-beta.2"
 description = "greetd greeter for the swayward-wm family"
 authors = ["Martin Trojer"]
 license = "GPL-3.0-or-later"

@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "swaywardgreet"
-version = "26.10.0-beta.1"
+version = "26.10.0-beta.2"
 dependencies = [
  "anyhow",
  "calloop",

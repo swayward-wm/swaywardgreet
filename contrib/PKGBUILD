@@ -13,8 +13,8 @@
 #   download. Run makepkg in this directory of a git checkout.
 
 pkgname=swaywardgreet
-pkgver=26.10.0beta1
-_tagver=26.10.0-beta.1
+pkgver=26.10.0beta2
+_tagver=26.10.0-beta.2
 pkgrel=1
 pkgdesc="Wayland greeter for greetd in the swayward-wm family"
 arch=('x86_64' 'aarch64')
