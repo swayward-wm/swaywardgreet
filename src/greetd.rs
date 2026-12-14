@@ -515,6 +515,10 @@ fn zeroize_command(cmd: GreetdCommand) {
     }
 }
 
+/// Bounded read/write timeout for best-effort cleanup `CancelSession` round trips so a slow
+/// or wedged PAM stack can never freeze the IPC worker after cancel or error.
+const CLEANUP_CANCEL_TIMEOUT: Duration = Duration::from_millis(200);
+
 struct IpcWorker {
     socket_path: PathBuf,
     policy: ReconnectPolicy,
@@ -528,6 +532,9 @@ struct IpcWorker {
     /// `Cancel` command with `gen <= handled_cancel_gen` was already reported in-flight or
     /// between PAM steps and is skipped.
     handled_cancel_gen: u64,
+    /// True while greetd may still hold a daemon-global configuring session that has not yet
+    /// been cleared by `CancelSession` or consumed by `StartSession`.
+    session_dirty: bool,
     stopped: bool,
 }
 
@@ -550,6 +557,7 @@ impl IpcWorker {
             stream: None,
             state: WorkerState::Idle,
             handled_cancel_gen: 0,
+            session_dirty: false,
             stopped: false,
         }
     }
@@ -594,7 +602,12 @@ impl IpcWorker {
                 if matches!(self.state, WorkerState::WaitingForPrompt(_)) {
                     self.cancel_between_requests(latest, true);
                 } else {
-                    self.emit(GreetdEvent::Cancelled);
+                    if self.session_dirty {
+                        self.cancel_session_quietly(latest);
+                    }
+                    if !self.stopped {
+                        self.emit(GreetdEvent::Cancelled);
+                    }
                 }
                 continue;
             }
@@ -749,24 +762,65 @@ impl IpcWorker {
         ctx: SessionContext,
         mut pending_secret: Option<SecretBuf>,
     ) {
-        let req = Request::CreateSession {
-            username: ctx.username.clone(),
-        };
-        tracing::debug!(user = %ctx.username, "greetd: CreateSession");
-        match self.round_trip_plain(cmd_gen, req) {
-            RoundTrip::Response(resp) => {
-                self.drive_pam_loop(cmd_gen, ctx, &mut pending_secret, resp);
-            }
-            RoundTrip::Cancelled(cgen) => {
-                clear_secret(&mut pending_secret);
-                self.handle_cancel(cgen);
-            }
-            RoundTrip::IoError(err) => {
-                clear_secret(&mut pending_secret);
-                self.handle_io_error(err);
-            }
-            RoundTrip::Fatal => {
-                clear_secret(&mut pending_secret);
+        let mut retried_stale = false;
+        loop {
+            let req = Request::CreateSession {
+                username: ctx.username.clone(),
+            };
+            self.session_dirty = true;
+            tracing::debug!(user = %ctx.username, "greetd: CreateSession");
+            match self.round_trip_plain(cmd_gen, req) {
+                RoundTrip::Response(Response::Error {
+                    error_type: ErrorType::Error,
+                    ref description,
+                }) if description.contains("already being configured") => {
+                    if !retried_stale {
+                        retried_stale = true;
+                        tracing::warn!(
+                            %description,
+                            "greetd: stale session open; cancelling and retrying CreateSession"
+                        );
+                        self.cancel_session_quietly(cmd_gen);
+                        if self.stopped {
+                            break;
+                        }
+                        if let Some(cgen) = self.cancel_since(cmd_gen) {
+                            clear_secret(&mut pending_secret);
+                            self.handle_cancel(cgen);
+                            return;
+                        }
+                        continue;
+                    }
+                    tracing::warn!(
+                        %description,
+                        "greetd: session still busy after CancelSession retry"
+                    );
+                    clear_secret(&mut pending_secret);
+                    self.state = WorkerState::Idle;
+                    self.stream = None;
+                    self.emit(GreetdEvent::Error(
+                        "greetd session busy; please try again".to_owned(),
+                    ));
+                    break;
+                }
+                RoundTrip::Response(resp) => {
+                    self.drive_pam_loop(cmd_gen, ctx, &mut pending_secret, resp);
+                    break;
+                }
+                RoundTrip::Cancelled(cgen) => {
+                    clear_secret(&mut pending_secret);
+                    self.handle_cancel(cgen);
+                    break;
+                }
+                RoundTrip::IoError(err) => {
+                    clear_secret(&mut pending_secret);
+                    self.handle_io_error(err);
+                    break;
+                }
+                RoundTrip::Fatal => {
+                    clear_secret(&mut pending_secret);
+                    break;
+                }
             }
         }
         clear_secret(&mut pending_secret);
@@ -923,23 +977,28 @@ impl IpcWorker {
                     };
                     match self.round_trip_plain(cmd_gen, start_req) {
                         RoundTrip::Response(Response::Success) => {
+                            self.session_dirty = false;
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::SessionStarted);
                         }
                         RoundTrip::Response(Response::Error { description, .. }) => {
-                            // Keep the stream: greetd cleanly resets session state on a normal
-                            // StartSession error so the next login attempt can reuse it.
+                            // In greetd 0.10.3 (context.rs), StartSession takes the configuring
+                            // slot before any fallible operation, so no CancelSession is needed.
+                            self.session_dirty = false;
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::Error(description));
                         }
                         RoundTrip::Response(Response::AuthMessage { .. }) => {
-                            // Protocol violation: greetd keeps per-connection session state, so
-                            // dropping the stream forces a fresh connection to reset it.
+                            // Protocol violation: reconnect and send a bounded CancelSession to
+                            // clear greetd's daemon-global session state.
                             self.stream = None;
                             self.state = WorkerState::Idle;
                             self.emit(GreetdEvent::Error(
                                 "unexpected auth message in StartSession reply".to_owned(),
                             ));
+                            if self.reconnect() {
+                                self.cancel_session_quietly(cmd_gen);
+                            }
                         }
                         RoundTrip::Cancelled(cgen) => self.handle_cancel(cgen),
                         RoundTrip::IoError(err) => self.handle_io_error(err),
@@ -951,23 +1010,29 @@ impl IpcWorker {
                     error_type: ErrorType::AuthError,
                     description,
                 } => {
-                    // Keep the stream: greetd guarantees the connection is clean after AuthError,
-                    // allowing immediate retry without reconnecting.
+                    // greetd does not clear the configuring session on AuthError; CancelSession
+                    // must be sent before the next CreateSession or greetd replies
+                    // "a session is already being configured".
                     clear_secret(pending_secret);
                     self.state = WorkerState::Idle;
                     self.emit(GreetdEvent::AuthFailed(description));
+                    self.cancel_session_quietly(cmd_gen);
                     return;
                 }
                 Response::Error {
                     error_type: ErrorType::Error,
                     description,
                 } => {
-                    // Generic Error can leave greetd's per-connection session half-configured;
-                    // dropping the stream forces a fresh connection on the next request.
+                    // Generic Error can leave the stream untrusted while greetd's configuring
+                    // session remains open daemon-wide: drop the stream first, then reconnect
+                    // and send a bounded CancelSession on the fresh connection.
                     clear_secret(pending_secret);
                     self.state = WorkerState::Idle;
                     self.stream = None;
                     self.emit(GreetdEvent::Error(description));
+                    if self.reconnect() {
+                        self.cancel_session_quietly(cmd_gen);
+                    }
                     return;
                 }
             }
@@ -981,12 +1046,14 @@ impl IpcWorker {
         tracing::debug!("greetd: CancelSession");
         match self.round_trip_plain(cmd_gen, Request::CancelSession) {
             RoundTrip::Response(Response::Success) => {
+                self.session_dirty = false;
                 if emit_event {
                     self.emit(GreetdEvent::Cancelled);
                 }
                 true
             }
             RoundTrip::Response(Response::Error { description, .. }) => {
+                self.session_dirty = false;
                 tracing::debug!(%description, "greetd: CancelSession returned error");
                 if emit_event {
                     self.emit(GreetdEvent::Cancelled);
@@ -994,33 +1061,83 @@ impl IpcWorker {
                 true
             }
             RoundTrip::Response(Response::AuthMessage { .. }) => {
-                // Protocol violation on CancelSession: drop the stream and reconnect to reset
-                // greetd's per-connection state.
+                // Protocol violation on CancelSession: reconnect and retry a bounded
+                // CancelSession to clear greetd's daemon-global session state.
                 self.stream = None;
                 let ok = self.reconnect();
-                if ok && emit_event {
-                    self.emit(GreetdEvent::Cancelled);
+                if ok {
+                    if emit_event {
+                        self.emit(GreetdEvent::Cancelled);
+                    }
+                    self.cancel_session_quietly(cmd_gen);
                 }
                 ok
             }
             RoundTrip::Cancelled(cgen) => {
-                self.handled_cancel_gen = self.handled_cancel_gen.max(cgen);
+                let latest = self.control.cancel_gen().max(cgen);
+                self.handled_cancel_gen = self.handled_cancel_gen.max(latest);
                 self.stream = None;
                 let ok = self.reconnect();
-                if ok && emit_event {
-                    self.emit(GreetdEvent::Cancelled);
+                if ok {
+                    if emit_event {
+                        self.emit(GreetdEvent::Cancelled);
+                    }
+                    self.cancel_session_quietly(latest);
                 }
                 ok
             }
             RoundTrip::IoError(err) => {
                 tracing::debug!(%err, "greetd: CancelSession I/O error; reconnecting");
                 let ok = self.reconnect();
-                if ok && emit_event {
-                    self.emit(GreetdEvent::Cancelled);
+                if ok {
+                    if emit_event {
+                        self.emit(GreetdEvent::Cancelled);
+                    }
+                    self.cancel_session_quietly(cmd_gen);
                 }
                 ok
             }
             RoundTrip::Fatal => false,
+        }
+    }
+
+    /// Best-effort bounded `CancelSession` to clear greetd's daemon-global session state after
+    /// an error or in-flight cancel. Uses a short socket timeout so a slow/wedged PAM stack
+    /// cannot freeze the IPC worker; if cleanup times out or is interrupted, `session_dirty`
+    /// stays set and `start_session_flow`'s stale-session retry recovers on the next login.
+    fn cancel_session_quietly(&mut self, cmd_gen: u64) {
+        if self.stream.is_none() && !self.reconnect() {
+            return;
+        }
+        if let Some(ref stream) = self.stream {
+            let _ = stream.set_read_timeout(Some(CLEANUP_CANCEL_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(CLEANUP_CANCEL_TIMEOUT));
+        }
+        tracing::debug!("greetd: CancelSession (cleanup)");
+        let rt = self.round_trip_plain(cmd_gen, Request::CancelSession);
+        if let Some(ref stream) = self.stream {
+            let _ = stream.set_read_timeout(None);
+            let _ = stream.set_write_timeout(None);
+        }
+        match rt {
+            RoundTrip::Response(Response::Success) => {
+                self.session_dirty = false;
+            }
+            RoundTrip::Response(Response::Error { description, .. }) => {
+                self.session_dirty = false;
+                tracing::debug!(%description, "greetd: cleanup CancelSession returned error");
+            }
+            RoundTrip::Response(Response::AuthMessage { .. }) => {
+                self.stream = None;
+            }
+            RoundTrip::Cancelled(_) => {
+                self.stream = None;
+            }
+            RoundTrip::IoError(err) => {
+                tracing::debug!(%err, "greetd: cleanup CancelSession I/O error");
+                self.stream = None;
+            }
+            RoundTrip::Fatal => {}
         }
     }
 
@@ -1035,6 +1152,9 @@ impl IpcWorker {
         self.handled_cancel_gen = self.handled_cancel_gen.max(latest);
         if self.reconnect() {
             self.emit(GreetdEvent::Cancelled);
+            // Dropping the socket unblocks read_from, but greetd's session state is
+            // daemon-global; send CancelSession on the new connection to clear it.
+            self.cancel_session_quietly(latest);
         }
     }
 
@@ -1831,6 +1951,14 @@ mod tests {
             .write_to(&mut stream)
             .unwrap();
 
+            // Must cancel the failed session before creating a fresh one (greetd keeps the
+            // session alive daemon-wide after AuthError until CancelSession).
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CancelSession => {}
+                other => panic!("expected CancelSession after AuthError, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+
             // Attempt 2: must send a fresh CreateSession on the same stream
             match Request::read_from(&mut stream).unwrap() {
                 Request::CreateSession { username } => assert_eq!(username, "eve"),
@@ -1915,7 +2043,8 @@ mod tests {
             .write_to(&mut stream)
             .unwrap();
 
-            // Next submit still works from Idle
+            // Next submit still works from Idle (greetd already took the configuring slot on
+            // StartSession before any fallible operation).
             match Request::read_from(&mut stream).unwrap() {
                 Request::CreateSession { username } => assert_eq!(username, "frank"),
                 other => panic!("unexpected: {other:?}"),
@@ -2037,11 +2166,17 @@ mod tests {
             // Signal test that worker is now blocked inside Response::read_from.
             let _ = stalled_tx.send(());
 
-            // Connection 2: worker reconnects after shutdown(Both) and succeeds.
+            // Connection 2: worker reconnects after shutdown(Both), cancels the daemon-global
+            // session, and then succeeds on the next submit.
             let Some(mut fresh_stream) = accept_timeout(&listener, TIMEOUT) else {
                 let _ = release_rx.recv_timeout(TIMEOUT);
                 return;
             };
+            match Request::read_from(&mut fresh_stream) {
+                Ok(Request::CancelSession) => {}
+                other => panic!("expected CancelSession on reconnected stream, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut fresh_stream).unwrap();
             match Request::read_from(&mut fresh_stream) {
                 Ok(Request::CreateSession { username }) => assert_eq!(username, "ivan"),
                 other => panic!("unexpected: {other:?}"),
@@ -2121,8 +2256,17 @@ mod tests {
                     server_flag.store(true, Ordering::SeqCst);
                 }
             }
-            // Accept the post-cancel reconnect cleanly so worker stays idle until drop.
-            let _ = accept_timeout(&listener, TIMEOUT);
+            // Accept the post-cancel reconnect and acknowledge the cleanup CancelSession.
+            if let Some(mut s2) = accept_timeout(&listener, TIMEOUT) {
+                match Request::read_from(&mut s2) {
+                    Ok(Request::CancelSession) => {
+                        let _ = Response::Success.write_to(&mut s2);
+                    }
+                    other => {
+                        panic!("expected CancelSession on post-cancel reconnect, got: {other:?}")
+                    }
+                }
+            }
         });
 
         let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
@@ -2175,14 +2319,30 @@ mod tests {
                 // Hold s1 open until worker shuts it down on cancel().
                 let _ = Request::read_from(&mut s1);
             }
-            // On the reconnected stream, verify the superseded queued Submit never arrives.
-            if let Some(mut s2) = accept_timeout(&listener, TIMEOUT) {
-                let _ = s2.set_read_timeout(Some(Duration::from_millis(150)));
-                if let Ok(Request::CreateSession { username }) = Request::read_from(&mut s2) {
+            // On the reconnected stream, acknowledge cleanup CancelSession and then verify the
+            // very next CreateSession is our fresh "marker" submit — never "queued-user".
+            let mut s2 = accept_timeout(&listener, TIMEOUT).expect("accept s2");
+            match Request::read_from(&mut s2) {
+                Ok(Request::CancelSession) => {
+                    Response::Success.write_to(&mut s2).unwrap();
+                }
+                other => panic!("expected CancelSession on s2, got: {other:?}"),
+            }
+            match Request::read_from(&mut s2) {
+                Ok(Request::CreateSession { username }) => {
                     if username == "queued-user" {
                         queued_flag.store(true, Ordering::SeqCst);
                     }
+                    assert_eq!(username, "marker");
+                    Response::Success.write_to(&mut s2).unwrap();
+                    match Request::read_from(&mut s2) {
+                        Ok(Request::StartSession { .. }) => {
+                            Response::Success.write_to(&mut s2).unwrap();
+                        }
+                        other => panic!("expected StartSession for marker, got: {other:?}"),
+                    }
                 }
+                other => panic!("expected marker CreateSession on s2, got: {other:?}"),
             }
         });
 
@@ -2212,6 +2372,26 @@ mod tests {
         assert_eq!(
             client2.recv_timeout(Duration::from_millis(100)),
             Err(RecvTimeoutError::Timeout)
+        );
+        // Send a fresh marker submit to force the worker through the queue and prove
+        // "queued-user" was dropped rather than merely unread.
+        client2
+            .submit(
+                "marker".into(),
+                secret("pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            client2.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "marker".into()
+            }
+        );
+        assert_eq!(
+            client2.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
         );
         assert!(
             !queued_user_seen.load(Ordering::SeqCst),
@@ -2399,8 +2579,16 @@ mod tests {
             .write_to(&mut stream1)
             .unwrap();
 
-            // Connection 2: worker must have dropped stream1 and reconnected for next submit
+            // Connection 2: worker must drop distrusted stream1 first, reconnect, send
+            // CancelSession on the fresh stream, then proceed with the next submit.
             let (mut stream2, _) = listener.accept().unwrap();
+            match Request::read_from(&mut stream2).unwrap() {
+                Request::CancelSession => {}
+                other => panic!(
+                    "expected CancelSession on fresh stream after generic error, got: {other:?}"
+                ),
+            }
+            Response::Success.write_to(&mut stream2).unwrap();
             match Request::read_from(&mut stream2).unwrap() {
                 Request::CreateSession { username } => assert_eq!(username, "kate"),
                 other => panic!("unexpected: {other:?}"),
@@ -2438,6 +2626,370 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn create_session_already_configuring_cancels_and_retries() {
+        let sock = temp_sock_path("stale-session-retry");
+        let server = spawn_mock_server(&sock, |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            // First CreateSession fails because a stale session is still open in greetd.
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "nina"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Error {
+                error_type: ErrorType::Error,
+                description: "a session is already being configured".into(),
+            }
+            .write_to(&mut stream)
+            .unwrap();
+
+            // Worker must send CancelSession and immediately retry CreateSession.
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CancelSession => {}
+                other => panic!("expected CancelSession on stale session, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "nina"),
+                other => panic!("expected retried CreateSession, got: {other:?}"),
+            }
+            Response::AuthMessage {
+                auth_message_type: AuthMessageType::Secret,
+                auth_message: "Password:".into(),
+            }
+            .write_to(&mut stream)
+            .unwrap();
+            match Request::read_from(&mut stream).unwrap() {
+                Request::PostAuthMessageResponse { response } => {
+                    assert_eq!(response.as_deref(), Some("pw"));
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+            match Request::read_from(&mut stream).unwrap() {
+                Request::StartSession { .. } => {}
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit("nina".into(), secret("pw"), vec!["swayward".into()], vec![])
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "nina".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn create_session_already_configuring_stops_after_one_retry() {
+        let sock = temp_sock_path("stale-session-bounded");
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let create_count_srv = Arc::clone(&create_count);
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Attempt 1: stale session error.
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => {
+                    assert_eq!(username, "oscar");
+                    create_count_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Error {
+                error_type: ErrorType::Error,
+                description: "a session is already being configured".into(),
+            }
+            .write_to(&mut stream)
+            .unwrap();
+
+            // Cleanup CancelSession.
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CancelSession => {}
+                other => panic!("expected CancelSession, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+
+            // Attempt 2: still busy — must NOT loop into a 3rd CreateSession.
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => {
+                    assert_eq!(username, "oscar");
+                    create_count_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Error {
+                error_type: ErrorType::Error,
+                description: "a session is already being configured".into(),
+            }
+            .write_to(&mut stream)
+            .unwrap();
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit(
+                "oscar".into(),
+                secret("pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Error("greetd session busy; please try again".into())
+        );
+        assert_eq!(create_count.load(Ordering::SeqCst), 2);
+
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn cancel_session_quietly_times_out_without_wedging_next_submit() {
+        let sock = temp_sock_path("cleanup-timeout");
+        let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            // Connection 1: stall on CreateSession until client cancels.
+            let mut s1 = accept_timeout(&listener, TIMEOUT).expect("accept s1");
+            match Request::read_from(&mut s1) {
+                Ok(Request::CreateSession { username }) => assert_eq!(username, "paul"),
+                other => panic!("unexpected on s1: {other:?}"),
+            }
+            let _ = stalled_tx.send(());
+
+            // Connection 2: accept cleanup CancelSession and stall without replying (simulating
+            // greetd still busy in PAM).
+            let mut s2 = accept_timeout(&listener, TIMEOUT).expect("accept s2");
+            match Request::read_from(&mut s2) {
+                Ok(Request::CancelSession) => {}
+                other => panic!("expected CancelSession on s2, got: {other:?}"),
+            }
+
+            // Connection 3: after CLEANUP_CANCEL_TIMEOUT, worker drops s2 and reconnects for the
+            // next Submit without freezing.
+            let mut s3 = accept_timeout(&listener, TIMEOUT).expect("accept s3");
+            match Request::read_from(&mut s3) {
+                Ok(Request::CreateSession { username }) => assert_eq!(username, "quinn"),
+                other => panic!("expected CreateSession on s3, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut s3).unwrap();
+            match Request::read_from(&mut s3) {
+                Ok(Request::StartSession { .. }) => {}
+                other => panic!("expected StartSession on s3, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut s3).unwrap();
+
+            let _ = release_rx.recv_timeout(TIMEOUT);
+            drop(s2);
+            drop(s1);
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit("paul".into(), secret("pw"), vec!["swayward".into()], vec![])
+            .unwrap();
+        stalled_rx.recv_timeout(TIMEOUT).unwrap();
+        client.cancel();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Cancelled
+        );
+
+        client
+            .submit(
+                "quinn".into(),
+                secret("pw"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(Duration::from_secs(1)).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "quinn".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+
+        let _ = release_tx.send(());
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn start_session_unexpected_auth_message_reconnects_and_cancels() {
+        let sock = temp_sock_path("start-session-auth-msg");
+        let server = spawn_mock_server(&sock, |listener| {
+            let (mut s1, _) = listener.accept().unwrap();
+            match Request::read_from(&mut s1).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "sam"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut s1).unwrap();
+            match Request::read_from(&mut s1).unwrap() {
+                Request::StartSession { .. } => {}
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::AuthMessage {
+                auth_message_type: AuthMessageType::Info,
+                auth_message: "unexpected".into(),
+            }
+            .write_to(&mut s1)
+            .unwrap();
+
+            // Worker reconnects, sends CancelSession, then accepts next login.
+            let (mut s2, _) = listener.accept().unwrap();
+            match Request::read_from(&mut s2).unwrap() {
+                Request::CancelSession => {}
+                other => panic!("expected CancelSession on s2, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut s2).unwrap();
+            match Request::read_from(&mut s2).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "sam"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut s2).unwrap();
+            match Request::read_from(&mut s2).unwrap() {
+                Request::StartSession { .. } => {}
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut s2).unwrap();
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit("sam".into(), secret("pw"), vec!["swayward".into()], vec![])
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "sam".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Error("unexpected auth message in StartSession reply".into())
+        );
+
+        client
+            .submit("sam".into(), secret("pw"), vec!["swayward".into()], vec![])
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "sam".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn cancel_during_auth_error_cleanup_still_sends_cancel_session() {
+        let sock = temp_sock_path("cancel-during-auth-cleanup");
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let cancel_seen_srv = Arc::clone(&cancel_seen);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            let mut s1 = accept_timeout(&listener, TIMEOUT).expect("accept s1");
+            match Request::read_from(&mut s1).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "tina"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Error {
+                error_type: ErrorType::AuthError,
+                description: "bad password".into(),
+            }
+            .write_to(&mut s1)
+            .unwrap();
+
+            // Either s1 receives CancelSession directly (if cancel raced after write) or s2
+            // receives it from the queued Idle Cancel because session_dirty stayed true. Keep
+            // listener alive until the client finishes, because cancel() may also interrupt s1
+            // right after s1 wrote Success and trigger a second CancelSession on s2.
+            if let Ok(Request::CancelSession) = Request::read_from(&mut s1) {
+                cancel_seen_srv.store(true, Ordering::SeqCst);
+                let _ = Response::Success.write_to(&mut s1);
+            }
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while done_rx.try_recv().is_err() && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s2, _)) => {
+                        let _ = s2.set_nonblocking(false);
+                        let _ = s2.set_read_timeout(Some(TIMEOUT));
+                        let _ = s2.set_write_timeout(Some(TIMEOUT));
+                        if let Ok(Request::CancelSession) = Request::read_from(&mut s2) {
+                            cancel_seen_srv.store(true, Ordering::SeqCst);
+                            let _ = Response::Success.write_to(&mut s2);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit(
+                "tina".into(),
+                secret("wrong"),
+                vec!["swayward".into()],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthFailed("bad password".into())
+        );
+        client.cancel();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::Cancelled
+        );
+
+        let _ = done_tx.send(());
+        drop(client);
+        server.join().unwrap();
+        assert!(
+            cancel_seen.load(Ordering::SeqCst),
+            "CancelSession must still be sent even when cancel() races post-AuthError cleanup"
+        );
         let _ = fs::remove_dir_all(sock.parent().unwrap());
     }
 

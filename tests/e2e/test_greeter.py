@@ -110,7 +110,7 @@ def test_full_login_flow(greet_env):
 
 
 def test_wrong_password_then_retry(greet_env):
-    """AuthError keeps greeter alive; second submit opens a fresh create_session and succeeds."""
+    """AuthError sends cancel_session, keeps greeter alive, and retry opens a fresh session."""
     user = getpass.getuser()
     greet_env.write_session("swayward.desktop", name="Swayward", exec_cmd="/usr/bin/swayward")
     conf = greet_env.write_config(default_user=user, default_session="swayward.desktop")
@@ -118,6 +118,13 @@ def test_wrong_password_then_retry(greet_env):
     def handler(req, state):
         kind = req["type"]
         if kind == "create_session":
+            if state.get("configuring"):
+                return {
+                    "type": "error",
+                    "error_type": "error",
+                    "description": "a session is already being configured",
+                }
+            state["configuring"] = True
             state["attempts"] = state.get("attempts", 0) + 1
             return {
                 "type": "auth_message",
@@ -132,7 +139,11 @@ def test_wrong_password_then_retry(greet_env):
                 "error_type": "auth_error",
                 "description": "Authentication failure",
             }
+        if kind == "cancel_session":
+            state["configuring"] = False
+            return {"type": "success"}
         if kind == "start_session":
+            state["configuring"] = False
             return {"type": "success"}
         return {"type": "error", "error_type": "error", "description": f"unexpected {kind}"}
 
@@ -162,12 +173,13 @@ def test_wrong_password_then_retry(greet_env):
     assert types == [
         "create_session",
         "post_auth_message_response",
+        "cancel_session",
         "create_session",
         "post_auth_message_response",
         "start_session",
     ], f"unexpected request sequence: {srv.requests!r}"
     assert srv.requests[1]["response"] == "wrong-pw"
-    assert srv.requests[3]["response"] == "right-pw"
+    assert srv.requests[4]["response"] == "right-pw"
 
 
 def test_multistep_visible_otp_prompt(greet_env):
