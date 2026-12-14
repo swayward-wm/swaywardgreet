@@ -975,7 +975,7 @@ impl IpcWorker {
                         cmd: ctx.session_cmd,
                         env: ctx.session_env,
                     };
-                    match self.round_trip_plain(cmd_gen, start_req) {
+                    match self.round_trip_start_session(cmd_gen, start_req) {
                         RoundTrip::Response(Response::Success) => {
                             self.session_dirty = false;
                             self.state = WorkerState::Idle;
@@ -1173,7 +1173,17 @@ impl IpcWorker {
         if self.stream.is_none() && !self.reconnect() {
             return RoundTrip::Fatal;
         }
-        self.do_round_trip(cmd_gen, |stream| req.write_to(stream))
+        self.do_round_trip(cmd_gen, false, |stream| req.write_to(stream))
+    }
+
+    /// `StartSession` round trip: if `greetd` has already replied `Response::Success`, the
+    /// session is `scheduled` and cannot be cancelled, so preserve `Success` even if a cancel
+    /// raced the reply.
+    fn round_trip_start_session(&mut self, cmd_gen: u64, req: Request) -> RoundTrip {
+        if self.stream.is_none() && !self.reconnect() {
+            return RoundTrip::Fatal;
+        }
+        self.do_round_trip(cmd_gen, true, |stream| req.write_to(stream))
     }
 
     fn round_trip_secret(&mut self, cmd_gen: u64, mut secret: SecretBuf) -> RoundTrip {
@@ -1181,7 +1191,7 @@ impl IpcWorker {
             secret.clear();
             return RoundTrip::Fatal;
         }
-        let res = self.do_round_trip(cmd_gen, |stream| {
+        let res = self.do_round_trip(cmd_gen, false, |stream| {
             let frame = encode_secret_response_frame(&secret);
             secret.clear();
             let write_res = stream
@@ -1195,7 +1205,7 @@ impl IpcWorker {
         res
     }
 
-    fn do_round_trip<F>(&mut self, cmd_gen: u64, write_fn: F) -> RoundTrip
+    fn do_round_trip<F>(&mut self, cmd_gen: u64, commit_on_success: bool, write_fn: F) -> RoundTrip
     where
         F: FnOnce(&mut &UnixStream) -> Result<(), greetd_ipc::codec::Error>,
     {
@@ -1230,6 +1240,9 @@ impl IpcWorker {
             self.stream = None;
             self.stopped = true;
             return RoundTrip::Cancelled(cancel_gen);
+        }
+        if commit_on_success && matches!(io_res, Ok(Response::Success)) {
+            return RoundTrip::Response(Response::Success);
         }
         if cancel_gen > cmd_gen {
             self.stream = None;
@@ -2836,6 +2849,51 @@ mod tests {
         );
 
         let _ = release_tx.send(());
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn start_session_success_not_discarded_by_racing_cancel() {
+        let sock = temp_sock_path("start-session-commit");
+        let (start_seen_tx, start_seen_rx) = mpsc::channel::<()>();
+
+        let server = spawn_mock_server(&sock, move |listener| {
+            let mut stream = accept_timeout(&listener, TIMEOUT).expect("accept");
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "rosa"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+
+            match Request::read_from(&mut stream).unwrap() {
+                Request::StartSession { .. } => {}
+                other => panic!("expected StartSession, got: {other:?}"),
+            }
+            // Write Success BEFORE signaling the test to fire cancel(), so Response::read_from
+            // decodes Ok(Response::Success) even if cancel_gen advances before post-check.
+            Response::Success.write_to(&mut stream).unwrap();
+            let _ = start_seen_tx.send(());
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .submit("rosa".into(), secret("pw"), vec!["swayward".into()], vec![])
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "rosa".into()
+            }
+        );
+        start_seen_rx.recv_timeout(TIMEOUT).unwrap();
+        client.cancel();
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+
         drop(client);
         server.join().unwrap();
         let _ = fs::remove_dir_all(sock.parent().unwrap());

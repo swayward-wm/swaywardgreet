@@ -213,6 +213,7 @@ pub struct GreeterState {
     eager_session: bool,
     pending_eager_prefill: bool,
     awaiting_prompt_answer: bool,
+    starting_session: bool,
     previous_user_before_manual: Option<(Option<usize>, Option<String>)>,
 
     fail_timeout: Duration,
@@ -318,6 +319,7 @@ impl GreeterState {
             eager_session: config.general.eager_session,
             pending_eager_prefill: false,
             awaiting_prompt_answer: false,
+            starting_session: false,
             previous_user_before_manual: None,
             fail_timeout: Duration::from_millis(config.general.fail_timeout_ms.into()),
             clear_after: Duration::from_millis(config.general.clear_input_after_ms.into()),
@@ -662,6 +664,7 @@ impl GreeterState {
             GreetdEvent::AuthSucceeded { .. } => {
                 self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
+                self.starting_session = true;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
                 self.clear_transient_banners();
@@ -670,6 +673,7 @@ impl GreeterState {
                 true
             }
             GreetdEvent::SessionStarted => {
+                self.starting_session = false;
                 self.password.clear();
                 self.visible_buf.clear();
                 false
@@ -677,6 +681,7 @@ impl GreeterState {
             GreetdEvent::AuthFailed(msg) => {
                 self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
+                self.starting_session = false;
                 self.auth = AuthState::Invalid;
                 self.failed_attempts = self.failed_attempts.saturating_add(1);
                 self.last_failure = Some(msg);
@@ -691,6 +696,7 @@ impl GreeterState {
             GreetdEvent::Error(msg) | GreetdEvent::Fatal(msg) => {
                 self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
+                self.starting_session = false;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
                 self.status_banner = None;
@@ -706,6 +712,7 @@ impl GreeterState {
             GreetdEvent::Cancelled => {
                 self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
+                self.starting_session = false;
                 self.auth = AuthState::Idle;
                 self.auth_idle_at = None;
                 self.clear_transient_banners();
@@ -875,6 +882,9 @@ impl GreeterState {
                 UiAction::Redraw
             }
             DropdownKind::User => {
+                if self.starting_session {
+                    return UiAction::Redraw;
+                }
                 let n_users = if self.show_users { self.users.len() } else { 0 };
                 if idx < n_users {
                     let had_active_pam =
@@ -912,7 +922,7 @@ impl GreeterState {
     /// Cycle the user selection by `delta` (`+1` forward, `-1` backward).
     /// Includes the `"Other..."` slot when `allow_manual` is enabled.
     pub fn cycle_user(&mut self, delta: i32) -> UiAction {
-        if !self.show_user_pill() {
+        if !self.show_user_pill() || self.starting_session {
             return UiAction::None;
         }
         self.pending_power_confirm = None;
