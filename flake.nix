@@ -170,5 +170,37 @@
       overlays.default = final: _: {
         swaywardgreet = final.callPackage swaywardgreet-package { };
       };
+
+      nixosModules = rec {
+        swaywardgreet =
+          {
+            config,
+            lib,
+            pkgs,
+            ...
+          }:
+          let
+            cfg = config.programs.swaywardgreet;
+            system = pkgs.stdenv.hostPlatform.system;
+          in
+          {
+            options.programs.swaywardgreet = {
+              enable = lib.mkEnableOption "swaywardgreet, Wayland greeter for greetd in the swayward-wm family";
+
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = self.packages.${system}.swaywardgreet;
+                defaultText = lib.literalExpression "swaywardgreet.packages.\${pkgs.stdenv.hostPlatform.system}.swaywardgreet";
+                description = "The swaywardgreet package to install.";
+              };
+            };
+
+            config = lib.mkIf cfg.enable {
+              environment.systemPackages = [ cfg.package ];
+            };
+          };
+
+        default = swaywardgreet;
+      };
     };
 }

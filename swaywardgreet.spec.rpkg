@@ -44,6 +44,8 @@ VCS:            {{{ git_dir_vcs }}}
 Source:         {{{ git_dir_pack }}}
 
 BuildRequires:  cargo-rpm-macros >= 26
+BuildRequires:  rust >= 1.88
+BuildRequires:  cargo >= 1.88
 BuildRequires:  pkgconfig(pango)
 BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(cairo-gobject)
@@ -63,6 +65,7 @@ Requires:       libwayland-client
 Requires:       libwayland-egl
 
 Suggests:       greetd
+Suggests:       swayward
 
 %description
 swaywardgreet is a graphical Wayland greeter for greetd that shares the
