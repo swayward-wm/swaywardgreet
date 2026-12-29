@@ -1,31 +1,43 @@
 {
+  # core functions
   lib,
-  cairo,
   fetchFromGitHub,
+  rustPlatform,
+
+  # nativeBuildInputs
   installShellFiles,
+  pkg-config,
+  scdoc,
+
+  # buildInputs
+  cairo,
   libGL,
   libxkbcommon,
-  nix-update-script,
   pango,
-  pkg-config,
-  rustPlatform,
-  scdoc,
-  versionCheckHook,
   wayland,
+
+  # nativeCheckInputs
+  util-linux,
+
+  # nativeInstallCheckInputs
+  versionCheckHook,
+
+  # passthru
+  nix-update-script,
 }:
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "swaywardgreet";
-  version = "26.10.0-beta.2";
+  version = "26.12.0";
 
   src = fetchFromGitHub {
     owner = "swayward-wm";
     repo = "swaywardgreet";
     tag = "swaywardgreet-v${finalAttrs.version}";
-    hash = "sha256-Zr3x3f1p5F38D3UzRcD7M72Qg6vgQncxjX3QYD6+ZBw=";
+    hash = "sha256-fo0bgQpcpf4QDQVze55LDvLQB2RxYWfYDBLmPLpSH8M=";
   };
 
-  cargoHash = "sha256-k/G6dQh/NqqFzZ17+XIrO/HemGqrjwpHtnoSBw9NrI8=";
+  cargoHash = "sha256-JrdoEqlHYz0reYJRB5YLWLAFmsL0GMrfI76pnDb3SNg=";
 
   __structuredAttrs = true;
   strictDeps = true;
@@ -44,8 +56,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     wayland
   ];
 
-  # Full test suite runs in upstream CI.
-  doCheck = false;
+  nativeCheckInputs = [
+    # setsid
+    util-linux
+  ];
 
   postInstall = ''
     installShellCompletion --cmd swaywardgreet \
@@ -89,6 +103,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   meta = {
     description = "Wayland greetd greeter for the swayward-wm family";
     homepage = "https://github.com/swayward-wm/swaywardgreet";
+    changelog = "https://github.com/swayward-wm/swaywardgreet/releases/tag/${finalAttrs.src.tag}";
     license = lib.licenses.gpl3Plus;
     maintainers = with lib.maintainers; [ martintrojer ];
     mainProgram = "swaywardgreet";
