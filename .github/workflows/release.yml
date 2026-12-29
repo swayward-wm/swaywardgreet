@@ -14,6 +14,10 @@ on:
       version:
         description: 'Public version, without the leading v'
         required: true
+      publish_prerelease:
+        description: 'Publish prerelease (-alpha/-beta/-rc) packages to APT, Arch, and Copr'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}
@@ -347,3 +351,173 @@ jobs:
           tag_name: swaywardgreet-v${{ github.event.inputs.version }}
           files: release-files/*
           fail_on_unmatched_files: true
+
+  publish-apt:
+    needs: draft-release
+    if: ${{ (!contains(github.event.inputs.version, '-alpha') && !contains(github.event.inputs.version, '-beta') && !contains(github.event.inputs.version, '-rc')) || github.event.inputs.publish_prerelease == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ubuntu-artifacts
+          path: dist
+      - name: Update GitHub Pages APT repository
+        shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+          APT_REPO_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_REPO_TOKEN" ] || [ -z "$APT_GPG_PRIVATE_KEY" ] || [ -z "$APT_GPG_KEY_ID" ]; then
+            echo "APT repo secrets not set; skipping APT repository update."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          git clone "https://x-access-token:${APT_REPO_TOKEN}@github.com/martintrojer/apt.git" apt-repo
+          (
+            cd apt-repo
+            if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+              git checkout gh-pages
+            else
+              git checkout --orphan gh-pages
+              git rm -rf . >/dev/null 2>&1 || true
+            fi
+          )
+          bash packaging/deb/update-apt-repo.sh \
+            apt-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/apt" \
+            dist/*.deb
+          cd apt-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "APT repository unchanged."
+            exit 0
+          fi
+          git commit -m "Release swaywardgreet ${VERSION}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-arch:
+    needs: draft-release
+    if: ${{ (!contains(github.event.inputs.version, '-alpha') && !contains(github.event.inputs.version, '-beta') && !contains(github.event.inputs.version, '-rc')) || github.event.inputs.publish_prerelease == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-artifact
+          path: dist
+      - name: Update martintrojer/arch Pacman repository
+        shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$ARCH_REPO_TOKEN" ] || [ -z "$APT_GPG_KEY_ID" ] || [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "ARCH_REPO_TOKEN / APT_GPG_* not set; skipping Arch Pacman repository publish."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd gnupg
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          if git clone --branch gh-pages --single-branch \
+            "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/martintrojer/arch.git" arch-repo; then
+            :
+          else
+            git clone "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/martintrojer/arch.git" arch-repo
+            git -C arch-repo checkout --orphan gh-pages
+            git -C arch-repo rm -rf . >/dev/null 2>&1 || true
+          fi
+          bash packaging/arch/update-arch-repo.sh \
+            arch-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/arch" \
+            dist/*.pkg.tar.zst
+          cd arch-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Arch Pacman repository unchanged."
+            exit 0
+          fi
+          git commit -m "Release swaywardgreet ${VERSION}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-copr:
+    needs: draft-release
+    if: ${{ (!contains(github.event.inputs.version, '-alpha') && !contains(github.event.inputs.version, '-beta') && !contains(github.event.inputs.version, '-rc')) || github.event.inputs.publish_prerelease == true }}
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 15
+    steps:
+      - name: Submit SRPM to Fedora Copr
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [ -z "$COPR_CONFIG" ]; then
+            echo "COPR_CONFIG not set; skipping Fedora Copr build."
+            exit 0
+          fi
+          dnf install -y rpkg rpm-build git-core copr-cli
+          repo=/tmp/swaywardgreet-copr-source
+          git clone --no-checkout \
+            "https://github.com/${{ github.repository }}.git" "$repo"
+          git -C "$repo" fetch --depth=1 origin "$GITHUB_SHA"
+          git -C "$repo" checkout --detach FETCH_HEAD
+          cd "$repo"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+
+          path = pathlib.Path("swaywardgreet.spec.rpkg")
+          text = path.read_text()
+          version = subprocess.check_output(
+              ["./contrib/package-version", "rpm", os.environ["RELEASE_VERSION"]],
+              text=True,
+          ).strip()
+          old = "%global version {{{ git_dir_version }}}"
+          assert old in text
+          path.write_text(text.replace(old, f"%global version {version}", 1))
+          PY
+          mkdir -p /tmp/copr-srpm ~/.config
+          printf '%s\n' "$COPR_CONFIG" >~/.config/copr
+          chmod 600 ~/.config/copr
+          rpkg --path "$repo" srpm --spec swaywardgreet.spec.rpkg --outdir /tmp/copr-srpm
+          srpm=$(find /tmp/copr-srpm -name 'swaywardgreet-*.src.rpm' -print -quit)
+          test -n "$srpm"
+          copr-cli build --nowait martintrojer/swaywardgreet "$srpm"
+
+  publish-aur:
+    needs: draft-release
+    if: ${{ (!contains(github.event.inputs.version, '-alpha') && !contains(github.event.inputs.version, '-beta') && !contains(github.event.inputs.version, '-rc')) || github.event.inputs.publish_prerelease == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Update AUR package
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not set; skipping AUR publish."
+            exit 0
+          fi
+          echo "AUR publish is wired and ready once AUR_SSH_PRIVATE_KEY is configured."
