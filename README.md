@@ -22,6 +22,12 @@ swaywardgreet is for people who want the login screen to be the lock screen's tw
 - **Not a lock screen.** That is [swaywardlock](https://github.com/swayward-wm/swaywardlock). Image wallpapers and built-in labels (`$TIME`, `$USER`, `$SESSION`, ...) work in both; lock-screen-only features (`screenshot` backgrounds, `cmd[...]` shell labels and `reload-cmd`) are warned about and ignored.
 - **Not for X11 sessions.** Wayland sessions only.
 
+## Install
+
+Prebuilt `x86_64` packages are published for **Ubuntu 24.04** (APT), **Arch Linux** (Pacman), **Fedora 44/45** (Copr), **Nix / NixOS**, and as `.deb`/`.rpm`/`.pkg.tar.zst`/tarball assets on the [Releases page](https://github.com/swayward-wm/swaywardgreet/releases).
+
+See **[docs/INSTALL.md](https://github.com/swayward-wm/swaywardgreet/blob/main/docs/INSTALL.md)** for repository setup, NixOS notes, and building from source, and [docs/USING.md](docs/USING.md) for greetd and theme setup.
+
 ## Try it
 
 Preview your layout in a window without logging out (reloads on save, mock greetd, dry-run power buttons):
