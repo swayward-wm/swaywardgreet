@@ -10,8 +10,6 @@ A GPU-rendered login screen for [greetd](https://sr.ht/~kennylevinsen/greetd/). 
 
 It is keyboard-first: the last user and session are pre-selected, so you can type your password as soon as the screen appears. User and session pills, a power bar (suspend, reboot, reboot to firmware, power off) and a ring that glows and sweeps are the whole interface.
 
-**Status: beta.**
-
 ## Why it exists
 
 greetd leaves the screen to the greeter. The usual choices are a terminal prompt (tuigreet), a GTK window (gtkgreet, regreet) or a display manager's themed screen. None of them look like your lock screen, and none of them are configured the way the rest of your swayward desktop is.

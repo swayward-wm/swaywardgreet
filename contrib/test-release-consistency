@@ -28,6 +28,9 @@ grep -q 'fonts-liberation' .github/workflows/release.yml
 test "$(./contrib/package-version debian 26.10.0-beta.1)" = '26.10.0~beta.1'
 test "$(./contrib/package-version rpm 26.10.0-beta.1)" = '26.10.0~beta.1'
 test "$(./contrib/package-version arch 26.10.0-beta.1)" = '26.10.0beta1'
+for target in debian rpm arch; do
+    test "$(./contrib/package-version "$target" 26.12.0)" = '26.12.0'
+done
 if command -v dpkg >/dev/null; then
     dpkg --compare-versions "$(./contrib/package-version debian 26.10.0-beta.1)" lt 26.10.0
 fi
