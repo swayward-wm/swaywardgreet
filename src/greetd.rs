@@ -110,11 +110,6 @@ pub enum GreetdCommand {
         session_cmd: Vec<String>,
         session_env: Vec<String>,
     },
-    /// Update the selected session command/env for an already-open eager session.
-    SetSession {
-        session_cmd: Vec<String>,
-        session_env: Vec<String>,
-    },
     /// Cancel any active session (between requests via `CancelSession`, or in-flight via socket
     /// shutdown + reconnect).
     Cancel,
@@ -137,6 +132,9 @@ pub enum GreetdEvent {
     Info(String),
     /// Non-fatal PAM error banner (already acknowledged with `response: None`).
     ErrorBanner(String),
+    /// The secret from [`GreetdCommand::PrefillSecret`] is gone: it answered a `Secret` prompt, or
+    /// was dropped after a PAM error. Any later prompt needs fresh user input.
+    PrefillConsumed,
     /// Authentication succeeded; UI should persist `last-user`/`last-session` best-effort.
     /// `StartSession` is sent immediately after emitting this event.
     AuthSucceeded { username: String },
@@ -165,6 +163,10 @@ struct ControlState {
     cancel_gen: u64,
     shutdown: bool,
     active_stream: Option<Arc<UnixStream>>,
+    /// Latest selected session, read by the worker right before `StartSession` so a selection
+    /// made while a request is blocked in PAM still wins.
+    session_cmd: Vec<String>,
+    session_env: Vec<String>,
 }
 
 impl SharedControl {
@@ -175,6 +177,8 @@ impl SharedControl {
                 cancel_gen: 0,
                 shutdown: false,
                 active_stream: None,
+                session_cmd: Vec::new(),
+                session_env: Vec::new(),
             }),
             cv: Condvar::new(),
         }
@@ -192,6 +196,11 @@ impl SharedControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel_gen
+    }
+
+    fn session(&self) -> (Vec<String>, Vec<String>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.session_cmd.clone(), guard.session_env.clone())
     }
 
     /// Sleep for `duration`, returning `true` early if shutdown was requested.
@@ -287,12 +296,37 @@ impl GreetdClient {
 
     /// Send a command to the worker. [`GreetdCommand::Cancel`] is routed through [`Self::cancel`]
     /// so in-flight requests are unblocked immediately and sticky cancellation is recorded.
+    /// The session carried by any other command becomes the latest selected session.
     pub fn send(&self, cmd: GreetdCommand) -> Result<(), SendError<GreetdCommand>> {
         if matches!(cmd, GreetdCommand::Cancel) {
             self.cancel();
             return Ok(());
         }
-        let guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let GreetdCommand::Submit {
+            session_cmd,
+            session_env,
+            ..
+        }
+        | GreetdCommand::StartEager {
+            session_cmd,
+            session_env,
+            ..
+        }
+        | GreetdCommand::PrefillSecret {
+            session_cmd,
+            session_env,
+            ..
+        }
+        | GreetdCommand::Answer {
+            session_cmd,
+            session_env,
+            ..
+        } = &cmd
+        {
+            guard.session_cmd.clone_from(session_cmd);
+            guard.session_env.clone_from(session_env);
+        }
         let gen = guard.cancel_gen;
         let res = self.cmd_tx.send(EnvelopedCommand { gen, cmd });
         drop(guard);
@@ -360,16 +394,11 @@ impl GreetdClient {
         })
     }
 
-    /// Update the selected session for an open eager session.
-    pub fn set_session(
-        &self,
-        session_cmd: Vec<String>,
-        session_env: Vec<String>,
-    ) -> Result<(), SendError<GreetdCommand>> {
-        self.send(GreetdCommand::SetSession {
-            session_cmd,
-            session_env,
-        })
+    /// Update the selected session. Takes effect even while the worker is blocked in PAM.
+    pub fn set_session(&self, session_cmd: Vec<String>, session_env: Vec<String>) {
+        let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.session_cmd = session_cmd;
+        guard.session_env = session_env;
     }
 
     /// Cancel any pending, active, or in-flight authentication request.
@@ -477,8 +506,9 @@ fn encode_secret_response_frame(secret: &SecretBuf) -> Zeroizing<Vec<u8>> {
 /// Active session metadata while the worker is waiting for user input after an `AuthMessage`.
 struct SessionContext {
     username: String,
-    session_cmd: Vec<String>,
-    session_env: Vec<String>,
+    /// Whether the pending secret came from [`GreetdCommand::PrefillSecret`], so the UI must be
+    /// told once it is used or dropped.
+    prefilled: bool,
     /// Whether the prompt currently awaiting a reply is a `Secret` prompt (as opposed to
     /// `Visible`).
     prompt_secret: bool,
@@ -624,8 +654,7 @@ impl IpcWorker {
                 GreetdCommand::Submit {
                     username,
                     mut secret,
-                    session_cmd,
-                    session_env,
+                    ..
                 } => {
                     if matches!(self.state, WorkerState::WaitingForPrompt(_))
                         && !self.cancel_between_requests(gen, false)
@@ -640,17 +669,12 @@ impl IpcWorker {
                     }
                     let ctx = SessionContext {
                         username,
-                        session_cmd,
-                        session_env,
+                        prefilled: false,
                         prompt_secret: false,
                     };
                     self.start_session_flow(gen, ctx, Some(secret));
                 }
-                GreetdCommand::StartEager {
-                    username,
-                    session_cmd,
-                    session_env,
-                } => {
+                GreetdCommand::StartEager { username, .. } => {
                     if matches!(self.state, WorkerState::WaitingForPrompt(_))
                         && !self.cancel_between_requests(gen, false)
                     {
@@ -662,8 +686,7 @@ impl IpcWorker {
                     }
                     let ctx = SessionContext {
                         username,
-                        session_cmd,
-                        session_env,
+                        prefilled: false,
                         prompt_secret: false,
                     };
                     self.start_session_flow(gen, ctx, None);
@@ -671,15 +694,13 @@ impl IpcWorker {
                 GreetdCommand::PrefillSecret {
                     username,
                     mut secret,
-                    session_cmd,
-                    session_env,
+                    ..
                 } => {
                     let prev = std::mem::replace(&mut self.state, WorkerState::Idle);
                     match prev {
-                        WorkerState::WaitingForPrompt(mut ctx) if ctx.username == username => {
-                            ctx.session_cmd = session_cmd;
-                            ctx.session_env = session_env;
+                        WorkerState::WaitingForPrompt(ctx) if ctx.username == username => {
                             if ctx.prompt_secret {
+                                self.emit(GreetdEvent::PrefillConsumed);
                                 self.handle_answer(gen, ctx, AuthResponse::Secret(secret));
                             } else {
                                 // Never leak a pre-submitted secret into a Visible prompt; keep
@@ -701,8 +722,7 @@ impl IpcWorker {
                             }
                             let ctx = SessionContext {
                                 username,
-                                session_cmd,
-                                session_env,
+                                prefilled: true,
                                 prompt_secret: false,
                             };
                             self.start_session_flow(gen, ctx, Some(secret));
@@ -715,24 +735,17 @@ impl IpcWorker {
                             }
                             let ctx = SessionContext {
                                 username,
-                                session_cmd,
-                                session_env,
+                                prefilled: true,
                                 prompt_secret: false,
                             };
                             self.start_session_flow(gen, ctx, Some(secret));
                         }
                     }
                 }
-                GreetdCommand::Answer {
-                    response,
-                    session_cmd,
-                    session_env,
-                } => {
+                GreetdCommand::Answer { response, .. } => {
                     let prev = std::mem::replace(&mut self.state, WorkerState::Idle);
                     match prev {
-                        WorkerState::WaitingForPrompt(mut ctx) => {
-                            ctx.session_cmd = session_cmd;
-                            ctx.session_env = session_env;
+                        WorkerState::WaitingForPrompt(ctx) => {
                             self.handle_answer(gen, ctx, response);
                         }
                         WorkerState::Idle => {
@@ -741,15 +754,6 @@ impl IpcWorker {
                             }
                             tracing::debug!("ignoring Answer while greetd worker is Idle");
                         }
-                    }
-                }
-                GreetdCommand::SetSession {
-                    session_cmd,
-                    session_env,
-                } => {
-                    if let WorkerState::WaitingForPrompt(ref mut ctx) = self.state {
-                        ctx.session_cmd = session_cmd;
-                        ctx.session_env = session_env;
                     }
                 }
             }
@@ -873,6 +877,9 @@ impl IpcWorker {
                 } => {
                     if let Some(secret) = pending_secret.take() {
                         tracing::debug!("greetd: auto-answering Secret prompt");
+                        if ctx.prefilled {
+                            self.emit(GreetdEvent::PrefillConsumed);
+                        }
                         match self.round_trip_secret(cmd_gen, secret) {
                             RoundTrip::Response(next) => response = next,
                             RoundTrip::Cancelled(cgen) => {
@@ -942,6 +949,9 @@ impl IpcWorker {
                     auth_message_type: AuthMessageType::Error,
                     auth_message,
                 } => {
+                    if ctx.prefilled && pending_secret.is_some() {
+                        self.emit(GreetdEvent::PrefillConsumed);
+                    }
                     clear_secret(pending_secret);
                     self.emit(GreetdEvent::ErrorBanner(auth_message));
                     tracing::debug!("greetd: acking Error AuthMessage");
@@ -971,10 +981,8 @@ impl IpcWorker {
                         username: ctx.username,
                     });
                     tracing::debug!("greetd: StartSession");
-                    let start_req = Request::StartSession {
-                        cmd: ctx.session_cmd,
-                        env: ctx.session_env,
-                    };
+                    let (cmd, env) = self.control.session();
+                    let start_req = Request::StartSession { cmd, env };
                     match self.round_trip_start_session(cmd_gen, start_req) {
                         RoundTrip::Response(Response::Success) => {
                             self.session_dirty = false;
@@ -1408,7 +1416,6 @@ impl MockWorker {
                         }
                     }
                 }
-                GreetdCommand::SetSession { .. } => {}
             }
         }
     }
@@ -2488,6 +2495,10 @@ mod tests {
         );
         assert_eq!(
             client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::PrefillConsumed
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
             GreetdEvent::AuthSucceeded {
                 username: "alice".into()
             }
@@ -2501,6 +2512,125 @@ mod tests {
         drop(client);
         server.join().unwrap();
         let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn session_changed_while_create_session_blocks_is_the_one_started() {
+        let sock = temp_sock_path("session-change-blocked");
+        let (create_seen_tx, create_seen_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = spawn_mock_server(&sock, move |listener| {
+            let mut stream = accept_timeout(&listener, TIMEOUT).expect("accept");
+            match Request::read_from(&mut stream).unwrap() {
+                Request::CreateSession { username } => assert_eq!(username, "alice"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            create_seen_tx.send(()).unwrap();
+            // Fingerprint reader waiting: no reply until the user has picked another session.
+            release_rx.recv_timeout(TIMEOUT).unwrap();
+            Response::Success.write_to(&mut stream).unwrap();
+            match Request::read_from(&mut stream).unwrap() {
+                Request::StartSession { cmd, env } => {
+                    assert_eq!(cmd, vec!["niri"]);
+                    assert_eq!(env, vec!["XDG_CURRENT_DESKTOP=niri"]);
+                }
+                other => panic!("expected StartSession, got: {other:?}"),
+            }
+            Response::Success.write_to(&mut stream).unwrap();
+        });
+
+        let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+        client
+            .start_eager("alice".into(), vec!["swayward".into()], vec![])
+            .unwrap();
+        create_seen_rx.recv_timeout(TIMEOUT).unwrap();
+        client.set_session(vec!["niri".into()], vec!["XDG_CURRENT_DESKTOP=niri".into()]);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::AuthSucceeded {
+                username: "alice".into()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(TIMEOUT).unwrap(),
+            GreetdEvent::SessionStarted
+        );
+
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn prefill_on_idle_worker_reports_consumed_before_follow_up_prompt() {
+        // The prefilled secret either answers the first Secret prompt or is dropped by a PAM
+        // error. Both must be reported before the next Secret prompt reaches the UI.
+        for pam_error_first in [false, true] {
+            let sock = temp_sock_path(&format!("prefill-consumed-{pam_error_first}"));
+            let server = spawn_mock_server(&sock, move |listener| {
+                let mut stream = accept_timeout(&listener, TIMEOUT).expect("accept");
+                match Request::read_from(&mut stream).unwrap() {
+                    Request::CreateSession { username } => assert_eq!(username, "alice"),
+                    other => panic!("unexpected: {other:?}"),
+                }
+                let (kind, message, want) = if pam_error_first {
+                    (AuthMessageType::Error, "Fingerprint failed", None)
+                } else {
+                    (AuthMessageType::Secret, "Password:", Some("pw"))
+                };
+                Response::AuthMessage {
+                    auth_message_type: kind,
+                    auth_message: message.into(),
+                }
+                .write_to(&mut stream)
+                .unwrap();
+                match Request::read_from(&mut stream).unwrap() {
+                    Request::PostAuthMessageResponse { response } => {
+                        assert_eq!(response.as_deref(), want);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+                Response::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "PIN:".into(),
+                }
+                .write_to(&mut stream)
+                .unwrap();
+            });
+
+            let client = GreetdClient::connect_with_policy(sock.clone(), fast_policy(3), None);
+            client
+                .prefill_secret(
+                    "alice".into(),
+                    secret("pw"),
+                    vec!["swayward".into()],
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(
+                client.recv_timeout(TIMEOUT).unwrap(),
+                GreetdEvent::PrefillConsumed
+            );
+            if pam_error_first {
+                assert_eq!(
+                    client.recv_timeout(TIMEOUT).unwrap(),
+                    GreetdEvent::ErrorBanner("Fingerprint failed".into())
+                );
+            }
+            assert_eq!(
+                client.recv_timeout(TIMEOUT).unwrap(),
+                GreetdEvent::Prompt {
+                    secret: true,
+                    message: "PIN:".into(),
+                }
+            );
+
+            drop(client);
+            server.join().unwrap();
+            let _ = fs::remove_dir_all(sock.parent().unwrap());
+        }
     }
 
     #[test]

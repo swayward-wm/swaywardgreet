@@ -371,6 +371,15 @@ impl GreeterState {
         self.manual_username.as_deref()
     }
 
+    /// Username to open an eager session for: `None` in lazy mode, and while the user is still
+    /// choosing (typing a username or resting on `"Other..."`).
+    pub fn eager_username(&self) -> Option<&str> {
+        if !self.eager_session || self.user_pill_is_editing() || self.is_on_other_slot() {
+            return None;
+        }
+        self.current_username()
+    }
+
     /// Display name for the active user (GECOS full name if set, else username).
     pub fn current_display_name(&self) -> Option<&str> {
         if let Some(idx) = self.selected_user {
@@ -625,12 +634,24 @@ impl GreeterState {
     pub fn on_greetd_event(&mut self, event: GreetdEvent, now: Instant) -> bool {
         match event {
             GreetdEvent::Prompt { secret, message } => {
+                // Leaving a user for manual entry cancels their session, so this prompt raced the
+                // cancel. Applying it would end the edit and send the rest of the username to the
+                // password field.
+                if self.user_pill_is_editing() || self.is_on_other_slot() {
+                    return false;
+                }
                 // In eager mode, a pre-submitted secret is already queued for the first Secret
                 // prompt; merge the prompt text and stay Validating instead of resetting to Idle.
                 if self.auth == AuthState::Validating && self.pending_eager_prefill && secret {
                     self.pending_eager_prefill = false;
                     self.prompt = Some(message);
                     return true;
+                }
+                // Keep a password typed before the first prompt arrived. Follow-up prompts ask
+                // for something else.
+                let follow_up = self.awaiting_prompt_answer || self.auth == AuthState::Validating;
+                if !secret || follow_up || self.input_mode != InputMode::Password {
+                    self.password.clear();
                 }
                 self.pending_eager_prefill = false;
                 self.pending_power_confirm = None;
@@ -643,7 +664,6 @@ impl GreeterState {
                     self.auth_idle_at = None;
                 }
                 self.open_dropdown = None;
-                self.password.clear();
                 self.visible_buf.clear();
                 self.input_mode = if secret {
                     InputMode::Password
@@ -660,6 +680,10 @@ impl GreeterState {
             GreetdEvent::ErrorBanner(msg) => {
                 self.error_banner = Some(msg);
                 true
+            }
+            GreetdEvent::PrefillConsumed => {
+                self.pending_eager_prefill = false;
+                false
             }
             GreetdEvent::AuthSucceeded { .. } => {
                 self.pending_eager_prefill = false;
@@ -685,7 +709,8 @@ impl GreeterState {
                 self.auth = AuthState::Invalid;
                 self.failed_attempts = self.failed_attempts.saturating_add(1);
                 self.last_failure = Some(msg);
-                self.clear_transient_banners();
+                // Keep the banners: PAM explains the failure there (e.g. account lockout). The
+                // next keystroke or submit clears them.
                 self.prompt = None;
                 self.input_mode = InputMode::Password;
                 self.password.clear();
@@ -768,11 +793,11 @@ impl GreeterState {
             return self.move_focus(-1);
         }
         if keysym == Keysym::Tab {
-            if self.focus == FocusTarget::UserPill && self.input_mode == InputMode::ManualUsername {
-                if !self.visible_buf.trim().is_empty() {
-                    return self.commit_manual_username();
-                }
-                self.cancel_manual_username();
+            if self.focus == FocusTarget::UserPill
+                && self.input_mode == InputMode::ManualUsername
+                && !self.visible_buf.trim().is_empty()
+            {
+                return self.commit_manual_username();
             }
             return self.move_focus(1);
         }
@@ -986,7 +1011,8 @@ impl GreeterState {
             self.clear_at = None;
             self.clear_transient_banners();
             self.input_mode = InputMode::Password;
-            if had_active_pam {
+            // An eager session may be blocked in PAM without having prompted yet.
+            if had_active_pam || self.eager_session {
                 self.pending_eager_prefill = false;
                 self.awaiting_prompt_answer = false;
                 self.prompt = None;
@@ -1019,6 +1045,8 @@ impl GreeterState {
         };
         self.open_dropdown = None;
         self.hover = None;
+        // Drop the user change if this ends a username edit: re-arming an eager session now would
+        // bring up a prompt that takes the focus and disarms the confirm.
         let _ = self.leave_user_pill_edit();
         self.focus = FocusTarget::PowerButton(idx);
 
@@ -1050,8 +1078,11 @@ impl GreeterState {
             if !self.visible_buf.trim().is_empty() {
                 return self.commit_manual_username();
             }
-            self.cancel_manual_username();
+            let restored = self.cancel_manual_username();
             self.focus = FocusTarget::Input;
+            if let Some(action) = restored {
+                return action;
+            }
             changed = true;
         }
         if changed {
@@ -1087,7 +1118,8 @@ impl GreeterState {
         self.input_mode = InputMode::ManualUsername;
         self.focus = FocusTarget::UserPill;
         self.input_state = InputState::Idle;
-        if had_active_pam {
+        // An eager session may be blocked in PAM without having prompted yet.
+        if had_active_pam || self.eager_session {
             UiAction::CancelAuth
         } else {
             UiAction::Redraw
@@ -1129,18 +1161,21 @@ impl GreeterState {
             self.clear_at = None;
             Some(UiAction::UserChanged { username: trimmed })
         } else {
-            self.cancel_manual_username();
-            None
+            self.cancel_manual_username()
         }
     }
 
-    fn cancel_manual_username(&mut self) {
+    /// Restore the user from before manual entry. In eager mode returns `UserChanged` for them,
+    /// because entering the edit cancelled their session.
+    fn cancel_manual_username(&mut self) -> Option<UiAction> {
         if let Some((prev_idx, prev_manual)) = self.previous_user_before_manual.take() {
             self.selected_user = prev_idx;
             self.manual_username = prev_manual;
         }
         self.visible_buf.clear();
         self.input_mode = InputMode::Password;
+        let username = self.eager_username()?.to_owned();
+        Some(UiAction::UserChanged { username })
     }
 
     fn is_on_other_slot(&self) -> bool {
@@ -1188,9 +1223,11 @@ impl GreeterState {
 
         let was_in_flight = self.auth == AuthState::Validating || self.awaiting_prompt_answer;
 
-        if self.input_mode == InputMode::ManualUsername || self.is_on_other_slot() {
-            self.cancel_manual_username();
-        }
+        let restored = if self.input_mode == InputMode::ManualUsername || self.is_on_other_slot() {
+            self.cancel_manual_username()
+        } else {
+            None
+        };
 
         self.password.clear();
         self.visible_buf.clear();
@@ -1209,7 +1246,7 @@ impl GreeterState {
             return UiAction::CancelAuth;
         }
 
-        UiAction::Redraw
+        restored.unwrap_or(UiAction::Redraw)
     }
 
     fn handle_input_key(
@@ -1803,6 +1840,161 @@ mod tests {
         ));
         assert_eq!(st.auth, AuthState::Idle);
         assert_eq!(st.prompt.as_deref(), Some("2FA PIN:"));
+    }
+
+    fn eager_state() -> GreeterState {
+        let mut cfg = Config::default();
+        cfg.general.eager_session = true;
+        GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![user("alice", "Alice", 1000), user("bob", "Bob", 1001)],
+            vec![session("swayward.desktop", "Swayward", "swayward")],
+            vec![PowerAction::Reboot],
+            None,
+        )
+    }
+
+    fn secret_prompt(message: &str) -> GreetdEvent {
+        GreetdEvent::Prompt {
+            secret: true,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn auth_failed_keeps_pam_banners_until_activity() {
+        let none = KeyModifiers::default();
+        for keysym in [Keysym::a, Keysym::Return] {
+            let mut st = base_state();
+            let now = Instant::now();
+            st.on_greetd_event(GreetdEvent::Info("Contact the admin".into()), now);
+            st.on_greetd_event(GreetdEvent::ErrorBanner("Account locked".into()), now);
+            st.on_greetd_event(GreetdEvent::AuthFailed("auth failed".into()), now);
+            assert_eq!(st.auth, AuthState::Invalid);
+            assert_eq!(st.status_banner.as_deref(), Some("Contact the admin"));
+            assert_eq!(st.error_banner.as_deref(), Some("Account locked"));
+
+            // The failure ring times out; the explanation stays until the user acts.
+            st.tick(now + Duration::from_secs(60));
+            assert_eq!(st.auth, AuthState::Idle);
+            assert_eq!(st.error_banner.as_deref(), Some("Account locked"));
+
+            let text = (keysym == Keysym::a).then_some("a");
+            st.on_key(keysym, text, none, now);
+            assert_eq!(st.status_banner, None);
+            assert_eq!(st.error_banner, None);
+        }
+    }
+
+    #[test]
+    fn prefill_consumed_lets_follow_up_secret_prompt_through() {
+        let mut st = eager_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        st.on_key(Keysym::p, Some("p"), none, now);
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, now),
+            UiAction::SubmitPassword { .. }
+        ));
+
+        // The worker was idle, so it answers the first prompt itself without a Prompt event.
+        st.on_greetd_event(GreetdEvent::PrefillConsumed, now);
+        assert_eq!(st.auth, AuthState::Validating);
+        st.on_greetd_event(secret_prompt("2FA PIN:"), now);
+        assert_eq!(st.auth, AuthState::Idle);
+
+        st.on_key(Keysym::_1, Some("1"), none, now);
+        assert!(matches!(
+            st.on_key(Keysym::Return, None, none, now),
+            UiAction::SubmitAnswer {
+                secret: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn first_secret_prompt_keeps_typed_password_and_other_prompts_clear_it() {
+        let mut st = eager_state();
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        st.on_key(Keysym::p, Some("p"), none, now);
+        st.on_key(Keysym::w, Some("w"), none, now);
+
+        st.on_greetd_event(secret_prompt("Password:"), now);
+        assert_eq!(st.password_len(), 2);
+
+        // A second prompt in the same conversation asks for something else.
+        st.on_greetd_event(secret_prompt("PIN:"), now);
+        assert_eq!(st.password_len(), 0);
+
+        // A visible prompt never keeps, or shows, a typed password.
+        let mut st = eager_state();
+        st.on_key(Keysym::p, Some("p"), none, now);
+        st.on_greetd_event(
+            GreetdEvent::Prompt {
+                secret: false,
+                message: "OTP:".into(),
+            },
+            now,
+        );
+        assert_eq!(st.password_len(), 0);
+        assert_eq!(st.auth_view().visible_text, Some(""));
+    }
+
+    #[test]
+    fn eager_manual_entry_cancels_and_leaving_it_rearms_restored_user() {
+        let now = Instant::now();
+        let none = KeyModifiers::default();
+        let assert_restored = |action: UiAction, st: &GreeterState| {
+            assert!(
+                matches!(&action, UiAction::UserChanged { username } if username == "alice"),
+                "got {action:?}"
+            );
+            assert_eq!(st.eager_username(), Some("alice"));
+        };
+
+        // No prompt has arrived (fingerprint reader waiting), so nothing looks active to the UI.
+        let mut st = eager_state();
+        assert_eq!(st.eager_username(), Some("alice"));
+        assert!(matches!(st.enter_manual_username(), UiAction::CancelAuth));
+        assert_eq!(st.eager_username(), None);
+        // A prompt that raced the cancel must not end the edit.
+        assert!(!st.on_greetd_event(secret_prompt("Password:"), now));
+        assert_eq!(st.input_mode, InputMode::ManualUsername);
+        let action = st.on_key(Keysym::Escape, None, none, now);
+        assert_restored(action, &st);
+
+        // Every other way to abandon an empty edit re-arms too.
+        st.enter_manual_username();
+        let action = st.on_key(Keysym::Tab, None, none, now);
+        assert_restored(action, &st);
+        st.enter_manual_username();
+        let action = st.focus_input();
+        assert_restored(action, &st);
+        st.enter_manual_username();
+        let action = st.clear_pending_power_confirm();
+        assert_restored(action, &st);
+
+        // Cycling: alice -> bob -> "Other..." -> Esc.
+        st.cycle_user(1);
+        assert!(matches!(st.cycle_user(1), UiAction::CancelAuth));
+        assert_eq!(st.user_pill_label(), OTHER_USER_LABEL);
+        assert_eq!(st.eager_username(), None);
+        assert!(matches!(
+            st.on_key(Keysym::Escape, None, none, now),
+            UiAction::UserChanged { username } if username == "bob"
+        ));
+
+        // Re-editing a committed manual username keeps it set, but must not arm it mid-edit.
+        st.enter_manual_username();
+        st.on_key(Keysym::d, Some("d"), none, now);
+        st.on_key(Keysym::Return, None, none, now);
+        assert_eq!(st.eager_username(), Some("d"));
+        st.enter_manual_username();
+        assert_eq!(st.manual_username.as_deref(), Some("d"));
+        assert_eq!(st.eager_username(), None);
     }
 
     #[test]

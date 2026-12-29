@@ -455,6 +455,161 @@ impl SeatInput {
     }
 }
 
+/// How to re-arm an eager session after a worker event, in increasing priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Rearm {
+    #[default]
+    No,
+    Backoff,
+    Now,
+}
+
+/// Decides when to open an eager `greetd` session. Idle in lazy mode, where
+/// [`GreeterState::eager_username`] is always `None`.
+#[derive(Debug, Default)]
+struct EagerSession {
+    /// Consecutive failures without user input while re-arming (bounds the retry loop).
+    failure_streak: u32,
+    /// Scheduled backoff deadline to re-arm.
+    rearm_at: Option<Instant>,
+    /// Whether the user submitted anything since the last eager start.
+    user_submitted: bool,
+    /// Whether a session was requested since the last `cancel()`. A `Cancelled` event that arrives
+    /// while this is set belongs to an earlier cancel and must not restart the session.
+    requested: bool,
+}
+
+impl EagerSession {
+    const MAX_FAILURES: u32 = 5;
+
+    fn reset_backoff(&mut self) {
+        self.failure_streak = 0;
+        self.rearm_at = None;
+    }
+
+    /// Open a session for the current user, if eager mode is on and a user is chosen.
+    fn start(&mut self, state: &GreeterState, greetd: &GreetdClient) {
+        self.rearm_at = None;
+        let Some(username) = state.eager_username() else {
+            return;
+        };
+        let (cmd, env) = state
+            .current_session()
+            .map(|s| (s.cmd.clone(), s.env.clone()))
+            .unwrap_or_default();
+        self.user_submitted = false;
+        self.requested = true;
+        let _ = greetd.start_eager(username.to_owned(), cmd, env);
+    }
+
+    fn on_submit(&mut self) {
+        self.reset_backoff();
+        self.user_submitted = true;
+        self.requested = true;
+    }
+
+    /// Cancel the current session. The resulting `Cancelled` event re-arms for whichever user is
+    /// selected by then.
+    fn cancel(&mut self, greetd: &GreetdClient) {
+        self.reset_backoff();
+        self.requested = false;
+        greetd.cancel();
+    }
+
+    fn on_event(&mut self, event: &GreetdEvent) -> Rearm {
+        match event {
+            GreetdEvent::Prompt { .. } | GreetdEvent::AuthSucceeded { .. } => {
+                self.reset_backoff();
+                Rearm::No
+            }
+            GreetdEvent::AuthFailed(_) if self.user_submitted => {
+                self.reset_backoff();
+                Rearm::Now
+            }
+            GreetdEvent::Cancelled if self.requested => Rearm::No,
+            GreetdEvent::Cancelled => {
+                self.reset_backoff();
+                Rearm::Now
+            }
+            // An AuthFailed nobody typed for (reader timeout, locked account) would fail again
+            // at once, so it backs off like an error.
+            GreetdEvent::AuthFailed(_) | GreetdEvent::Error(_) => Rearm::Backoff,
+            GreetdEvent::Info(_)
+            | GreetdEvent::ErrorBanner(_)
+            | GreetdEvent::PrefillConsumed
+            | GreetdEvent::SessionStarted
+            | GreetdEvent::Fatal(_) => Rearm::No,
+        }
+    }
+
+    /// Carry out the re-arm decided by [`Self::on_event`], once `state` has applied the events.
+    fn rearm(&mut self, how: Rearm, state: &GreeterState, greetd: &GreetdClient, now: Instant) {
+        match how {
+            Rearm::Now => self.start(state, greetd),
+            Rearm::Backoff
+                if state.eager_username().is_some() && self.failure_streak < Self::MAX_FAILURES =>
+            {
+                let backoff = Duration::from_millis(200 * (1u64 << self.failure_streak.min(4)));
+                self.failure_streak += 1;
+                self.rearm_at = Some(now + backoff);
+            }
+            Rearm::Backoff | Rearm::No => {}
+        }
+    }
+}
+
+/// Forward the authentication part of a UI action to the worker. Other actions do nothing here.
+fn dispatch_auth_action(
+    action: UiAction,
+    state: &mut GreeterState,
+    greetd: &GreetdClient,
+    eager: &mut EagerSession,
+    eager_mode: bool,
+) {
+    let res = match action {
+        UiAction::SubmitPassword {
+            username,
+            secret,
+            session_cmd,
+            session_env,
+        } => {
+            eager.on_submit();
+            if eager_mode {
+                greetd.prefill_secret(username, secret, session_cmd, session_env)
+            } else {
+                greetd.submit(username, secret, session_cmd, session_env)
+            }
+        }
+        UiAction::SubmitAnswer {
+            response,
+            secret,
+            session_cmd,
+            session_env,
+        } => {
+            let answer = secret
+                .map(AuthResponse::Secret)
+                .or(response.map(AuthResponse::Visible));
+            let Some(answer) = answer else { return };
+            eager.on_submit();
+            greetd.answer(answer, session_cmd, session_env)
+        }
+        UiAction::CancelAuth => {
+            eager.cancel(greetd);
+            return;
+        }
+        UiAction::UserChanged { username } => {
+            tracing::debug!(user = %username, "user changed");
+            eager.cancel(greetd);
+            return;
+        }
+        UiAction::None | UiAction::Redraw | UiAction::RunPower(_) => return,
+    };
+    if let Err(err) = res {
+        tracing::error!("greetd worker channel closed: {err}");
+        state.error_banner = Some("greetd worker is unavailable".to_owned());
+    }
+}
+
 /// Main `swaywardgreet` Wayland application state.
 pub struct App {
     conn: Connection,
@@ -489,13 +644,7 @@ pub struct App {
 
     /// Single unified calloop timer for state deadlines, animations, and clock minute ticks.
     timer: Option<RegistrationToken>,
-    /// Last session id sent to `greetd` in eager mode.
-    last_eager_session_id: Option<String>,
-    /// Consecutive `GreetdEvent::Error` count while re-arming eager sessions (bounds retry loop).
-    eager_error_streak: u32,
-    /// Scheduled backoff deadline to re-arm an eager session after a transient
-    /// `GreetdEvent::Error`.
-    eager_rearm_at: Option<Instant>,
+    eager: EagerSession,
     /// Set when the event loop should exit.
     exit: Option<ExitCode>,
 }
@@ -808,9 +957,7 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
         preview: cli.preview,
         preview_watcher,
         timer: None,
-        last_eager_session_id: None,
-        eager_error_streak: 0,
-        eager_rearm_at: None,
+        eager: EagerSession::default(),
         exit: None,
     };
 
@@ -837,7 +984,7 @@ fn run_inner(cli: &Cli) -> anyhow::Result<ExitCode> {
     }
 
     // Eager greetd session creation (opt-in for fingerprint/smartcard-first PAM stacks).
-    app.maybe_start_eager_session();
+    app.eager.start(&app.state, &app.greetd);
 
     // Under `--preview`, poll watched config files for live reload.
     if app.preview_watcher.is_some() {
@@ -1133,7 +1280,7 @@ impl App {
         if let Some(deadline) = self.state.next_deadline() {
             delay = delay.min(deadline.saturating_duration_since(now));
         }
-        if let Some(rearm) = self.eager_rearm_at {
+        if let Some(rearm) = self.eager.rearm_at {
             delay = delay.min(rearm.saturating_duration_since(now));
         }
         let clock_now = self.fade.clock().now();
@@ -1163,115 +1310,32 @@ impl App {
         }
         let now = Instant::now();
         let _ = self.state.tick(now);
-        if let Some(rearm) = self.eager_rearm_at {
-            if now >= rearm {
-                self.eager_rearm_at = None;
-                self.maybe_start_eager_session();
-            }
+        if self.eager.rearm_at.is_some_and(|rearm| now >= rearm) {
+            self.eager.start(&self.state, &self.greetd);
         }
         // Always draw on timer tick: animations, state deadlines, field fades, and minute ticks
         // all expect a frame (WidgetCanvas damage-tracks unchanged frames cheaply).
         self.draw_all();
     }
 
-    fn maybe_start_eager_session(&mut self) {
-        if !self.config.general.eager_session {
-            return;
-        }
-        let Some(username) = self.state.current_username().map(ToOwned::to_owned) else {
-            return;
-        };
-        let (cmd, env, sess_id) = match self.state.current_session() {
-            Some(s) => (s.cmd.clone(), s.env.clone(), Some(s.id.clone())),
-            None => (Vec::new(), Vec::new(), None),
-        };
-        self.last_eager_session_id = sess_id;
-        let _ = self.greetd.start_eager(username, cmd, env);
-    }
-
-    fn sync_eager_session_if_changed(&mut self) {
-        if !self.config.general.eager_session {
-            return;
-        }
-        let current_id = self.state.current_session().map(|s| s.id.clone());
-        if current_id != self.last_eager_session_id {
-            self.last_eager_session_id = current_id;
-            if let Some(s) = self.state.current_session() {
-                let _ = self.greetd.set_session(s.cmd.clone(), s.env.clone());
-            }
-        }
-    }
-
     fn dispatch_ui_action(&mut self, action: UiAction) {
-        self.sync_eager_session_if_changed();
-        match action {
-            UiAction::None => {}
-            UiAction::Redraw => {
-                self.draw_all();
-            }
-            UiAction::SubmitPassword {
-                username,
-                secret,
-                session_cmd,
-                session_env,
-            } => {
-                self.eager_error_streak = 0;
-                self.eager_rearm_at = None;
-                let res = if self.config.general.eager_session {
-                    self.greetd
-                        .prefill_secret(username, secret, session_cmd, session_env)
-                } else {
-                    self.greetd
-                        .submit(username, secret, session_cmd, session_env)
-                };
-                if let Err(err) = res {
-                    tracing::error!("greetd worker channel closed: {err}");
-                    self.state.error_banner = Some("greetd worker is unavailable".to_owned());
-                }
-                self.draw_all();
-            }
-            UiAction::SubmitAnswer {
-                response,
-                secret,
-                session_cmd,
-                session_env,
-            } => {
-                let answer = if let Some(sec) = secret {
-                    Some(AuthResponse::Secret(sec))
-                } else {
-                    response.map(AuthResponse::Visible)
-                };
-                if let Some(ans) = answer {
-                    if let Err(err) = self.greetd.answer(ans, session_cmd, session_env) {
-                        tracing::error!("greetd worker channel closed: {err}");
-                        self.state.error_banner = Some("greetd worker is unavailable".to_owned());
-                    }
-                }
-                self.draw_all();
-            }
-            UiAction::CancelAuth => {
-                self.greetd.cancel();
-                self.draw_all();
-            }
-            UiAction::UserChanged { username } => {
-                self.eager_error_streak = 0;
-                self.eager_rearm_at = None;
-                self.greetd.cancel();
-                if self.config.general.eager_session {
-                    let (cmd, env, sess_id) = match self.state.current_session() {
-                        Some(s) => (s.cmd.clone(), s.env.clone(), Some(s.id.clone())),
-                        None => (Vec::new(), Vec::new(), None),
-                    };
-                    self.last_eager_session_id = sess_id;
-                    let _ = self.greetd.start_eager(username, cmd, env);
-                }
-                self.draw_all();
-            }
-            UiAction::RunPower(action) => {
-                self.spawn_power_action(action);
-                self.draw_all();
-            }
+        // The action may have changed the session while the worker is blocked in PAM.
+        if let Some(s) = self.state.current_session() {
+            self.greetd.set_session(s.cmd.clone(), s.env.clone());
         }
+        match action {
+            UiAction::None => return,
+            UiAction::Redraw => {}
+            UiAction::RunPower(action) => self.spawn_power_action(action),
+            action => dispatch_auth_action(
+                action,
+                &mut self.state,
+                &self.greetd,
+                &mut self.eager,
+                self.config.general.eager_session,
+            ),
+        }
+        self.draw_all();
     }
 
     fn spawn_power_action(&mut self, action: PowerAction) {
@@ -1323,45 +1387,21 @@ impl App {
 
     fn drain_greetd_events(&mut self) {
         let mut needs_redraw = false;
-        let mut rearm_immediate = false;
-        let mut rearm_with_backoff = false;
+        let mut rearm = Rearm::No;
         let mut applied_events: Vec<&'static str> = Vec::new();
 
         while let Ok(ev) = self.greetd.try_recv() {
+            rearm = rearm.max(self.eager.on_event(&ev));
             let label = match &ev {
-                GreetdEvent::Prompt { secret: true, .. } => {
-                    self.eager_error_streak = 0;
-                    self.eager_rearm_at = None;
-                    Some("prompt (secret)")
-                }
-                GreetdEvent::Prompt { secret: false, .. } => {
-                    self.eager_error_streak = 0;
-                    self.eager_rearm_at = None;
-                    Some("prompt (visible)")
-                }
-                GreetdEvent::AuthSucceeded { .. } => {
-                    self.eager_error_streak = 0;
-                    self.eager_rearm_at = None;
-                    Some("auth_succeeded")
-                }
-                GreetdEvent::AuthFailed(_) => {
-                    self.eager_error_streak = 0;
-                    self.eager_rearm_at = None;
-                    rearm_immediate = true;
-                    Some("auth_failed")
-                }
-                GreetdEvent::Cancelled => {
-                    self.eager_error_streak = 0;
-                    self.eager_rearm_at = None;
-                    rearm_immediate = true;
-                    Some("cancelled")
-                }
-                GreetdEvent::Error(_) => {
-                    rearm_with_backoff = true;
-                    Some("error")
-                }
+                GreetdEvent::Prompt { secret: true, .. } => Some("prompt (secret)"),
+                GreetdEvent::Prompt { secret: false, .. } => Some("prompt (visible)"),
+                GreetdEvent::AuthSucceeded { .. } => Some("auth_succeeded"),
+                GreetdEvent::AuthFailed(_) => Some("auth_failed"),
+                GreetdEvent::Cancelled => Some("cancelled"),
+                GreetdEvent::Error(_) => Some("error"),
                 GreetdEvent::Info(_)
                 | GreetdEvent::ErrorBanner(_)
+                | GreetdEvent::PrefillConsumed
                 | GreetdEvent::SessionStarted
                 | GreetdEvent::Fatal(_) => None,
             };
@@ -1383,16 +1423,9 @@ impl App {
             }
         }
 
-        if self.config.general.eager_session {
-            if rearm_immediate {
-                self.maybe_start_eager_session();
-            } else if rearm_with_backoff && self.eager_error_streak < 5 {
-                let backoff = Duration::from_millis(200 * (1u64 << self.eager_error_streak.min(4)));
-                self.eager_error_streak += 1;
-                self.eager_rearm_at = Some(Instant::now() + backoff);
-                self.reschedule_timer();
-            }
-        }
+        self.eager
+            .rearm(rearm, &self.state, &self.greetd, Instant::now());
+        self.reschedule_timer();
 
         if needs_redraw {
             self.draw_all();
@@ -2585,5 +2618,160 @@ mod tests {
         // Hotspot (1, 1) is the opaque arrow tip.
         let tip = (FALLBACK_CURSOR_SIZE as usize + 1) * 4;
         assert_eq!(bytes[tip + 3], 0xff);
+    }
+
+    /// Eager-mode state plus a preview worker, driven like `App` does without Wayland.
+    struct EagerHarness {
+        config: Config,
+        state: GreeterState,
+        greetd: GreetdClient,
+        eager: EagerSession,
+        now: Instant,
+    }
+
+    impl EagerHarness {
+        fn new() -> Self {
+            let mut config = Config::default();
+            config.general.eager_session = true;
+            let user = |name: &str, uid| UserEntry {
+                username: name.into(),
+                display_name: name.into(),
+                uid,
+                home: PathBuf::from("/"),
+                shell: PathBuf::from("/bin/sh"),
+            };
+            let sessions = vec![Session {
+                id: "swayward.desktop".into(),
+                name: "Swayward".into(),
+                cmd: vec!["swayward".into()],
+                env: vec![],
+                desktop_names: vec![],
+            }];
+            let state = GreeterState::new(
+                &config,
+                &PersistedState::default(),
+                vec![user("alice", 1000), user("bob", 1001)],
+                sessions,
+                vec![],
+                None,
+            );
+            Self {
+                config,
+                state,
+                greetd: GreetdClient::mock(None),
+                eager: EagerSession::default(),
+                now: Instant::now(),
+            }
+        }
+
+        fn dispatch(&mut self, action: UiAction) {
+            dispatch_auth_action(
+                action,
+                &mut self.state,
+                &self.greetd,
+                &mut self.eager,
+                self.config.general.eager_session,
+            );
+        }
+
+        fn apply(&mut self, event: GreetdEvent) {
+            let how = self.eager.on_event(&event);
+            process_greetd_event(
+                event,
+                &mut self.state,
+                &self.config,
+                Path::new("/nonexistent"),
+                true,
+                self.now,
+            );
+            self.eager.rearm(how, &self.state, &self.greetd, self.now);
+        }
+
+        /// Apply worker events until it goes quiet; returns `(prompts, cancels)`.
+        fn settle(&mut self) -> (usize, usize) {
+            let mut seen = (0, 0);
+            while let Ok(event) = self.greetd.recv_timeout(Duration::from_millis(200)) {
+                match event {
+                    GreetdEvent::Prompt { .. } => seen.0 += 1,
+                    GreetdEvent::Cancelled => seen.1 += 1,
+                    ref other => panic!("unexpected event: {other:?}"),
+                }
+                self.apply(event);
+            }
+            seen
+        }
+    }
+
+    #[test]
+    fn user_change_starts_one_eager_session() {
+        let mut h = EagerHarness::new();
+        h.eager.start(&h.state, &h.greetd);
+        assert_eq!(h.settle(), (1, 0));
+
+        let action = h.state.cycle_user(1);
+        assert!(matches!(&action, UiAction::UserChanged { username } if username == "bob"));
+        h.dispatch(action);
+        assert_eq!(h.settle(), (1, 1), "one Cancelled, then one new session");
+
+        // A Cancelled left over from an earlier cancel must not restart the new session.
+        h.apply(GreetdEvent::Cancelled);
+        assert_eq!(h.settle(), (0, 0));
+    }
+
+    #[test]
+    fn manual_entry_holds_eager_session_until_escape() {
+        let mut h = EagerHarness::new();
+        h.eager.start(&h.state, &h.greetd);
+        // No prompt has reached the UI yet.
+        let action = h.state.enter_manual_username();
+        h.dispatch(action);
+        // The mock prompts at once, so that prompt may or may not beat the cancel.
+        let (prompts, cancels) = h.settle();
+        assert!(
+            prompts <= 1 && cancels == 1,
+            "{prompts} prompts, {cancels} cancels"
+        );
+        assert_eq!(
+            h.state.input_mode,
+            crate::ui::state::InputMode::ManualUsername
+        );
+        assert!(!h.eager.requested);
+
+        let action = h.state.on_key(
+            Keysym::Escape,
+            None,
+            crate::ui::state::KeyModifiers::default(),
+            h.now,
+        );
+        h.dispatch(action);
+        assert_eq!(h.settle(), (1, 1));
+        assert_eq!(h.state.current_username(), Some("alice"));
+    }
+
+    #[test]
+    fn auth_failed_without_submission_backs_off_and_stops() {
+        let mut h = EagerHarness::new();
+        let failed = || GreetdEvent::AuthFailed("reader timeout".into());
+        h.eager.start(&h.state, &h.greetd);
+        for ms in [200, 400, 800, 1600, 3200] {
+            h.apply(failed());
+            assert_eq!(h.eager.rearm_at, Some(h.now + Duration::from_millis(ms)));
+            // What the timer does at the deadline.
+            h.eager.start(&h.state, &h.greetd);
+            assert_eq!(h.eager.rearm_at, None);
+        }
+        h.apply(failed());
+        assert_eq!(h.eager.rearm_at, None, "retries are bounded");
+
+        // A failure of something the user submitted re-arms at once with a fresh streak.
+        h.eager.on_submit();
+        h.apply(failed());
+        assert_eq!(h.eager.failure_streak, 0);
+        assert_eq!(h.eager.rearm_at, None);
+        assert!(!h.eager.user_submitted, "a new session was started");
+
+        // That submission does not excuse the next unattended failure.
+        h.apply(failed());
+        assert_eq!(h.eager.rearm_at, Some(h.now + Duration::from_millis(200)));
     }
 }
