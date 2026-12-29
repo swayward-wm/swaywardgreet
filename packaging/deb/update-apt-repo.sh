@@ -57,7 +57,7 @@ done
     -o APT::FTPArchive::Release::Codename="stable" \
     -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
     -o APT::FTPArchive::Release::Components="main" \
-    -o APT::FTPArchive::Release::Description="APT repository for martintrojer packages (Ubuntu 22.04+, Debian 12+)" \
+    -o APT::FTPArchive::Release::Description="APT repository for martintrojer packages" \
     release dists/stable >dists/stable/Release
 )
 
@@ -89,7 +89,7 @@ cat >"$repo_dir/index.html" <<EOF
 </head>
 <body>
   <h1>martintrojer APT repository</h1>
-  <p>Debian and Ubuntu (glibc &ge; 2.35: Ubuntu 22.04+, Debian 12+), <code>amd64</code> and <code>arm64</code>.</p>
+  <p>Packages for Debian and Ubuntu, <code>amd64</code> and <code>arm64</code>. Supported releases and architectures vary by package; see the documentation of each package.</p>
   <p>Available packages: <code>${pkgs}</code></p>
   <pre><code>curl -fsSL ${site_url}/martintrojer.gpg | sudo tee /usr/share/keyrings/martintrojer.gpg &gt;/dev/null
 cat &lt;&lt;'EOT' | sudo tee /etc/apt/sources.list.d/martintrojer.sources &gt;/dev/null
@@ -99,7 +99,7 @@ Suites: stable
 Components: main
 Signed-By: /usr/share/keyrings/martintrojer.gpg
 EOT
-sudo apt update &amp;&amp; sudo apt install vtmux</code></pre>
+sudo apt update &amp;&amp; sudo apt install &lt;package&gt;</code></pre>
 </body>
 </html>
 EOF

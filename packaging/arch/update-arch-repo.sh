@@ -226,7 +226,7 @@ cat &lt;&lt;'EOT' | sudo tee -a /etc/pacman.conf &gt;/dev/null
 [martintrojer]
 Server = ${site_url}/\$arch
 EOT
-sudo pacman -Syu vtmux</code></pre>
+sudo pacman -Syu &lt;package&gt;</code></pre>
 </body>
 </html>
 EOF
