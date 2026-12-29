@@ -6,7 +6,7 @@ and GitHub Releases.
 
 ## Debian / Ubuntu (APT)
 
-Signed APT repository (Ubuntu 24.04+ / Debian 12+, `amd64`):
+Signed APT repository (Ubuntu 24.04, `amd64`; Debian is untested):
 
 ```sh
 curl -fsSL https://martintrojer.github.io/apt/martintrojer.gpg \
@@ -38,7 +38,7 @@ cat <<'EOF' | sudo tee -a /etc/pacman.conf >/dev/null
 Server = https://martintrojer.github.io/arch/$arch
 EOF
 
-sudo pacman -Sy swaywardgreet
+sudo pacman -Syu swaywardgreet
 ```
 
 ## Fedora (Copr)
@@ -56,8 +56,10 @@ Install from the flake:
 nix profile install github:swayward-wm/swaywardgreet
 ```
 
-Or add `github:swayward-wm/swaywardgreet` as a flake input and enable
-`nixosModules.default` for `greetd` integration.
+Or add `github:swayward-wm/swaywardgreet` as a flake input, import its
+`nixosModules.default`, and set `programs.swaywardgreet.enable = true`. That
+only installs the package: configure `services.greetd` separately to run it
+(see [USING.md](USING.md)).
 
 ## GitHub Releases
 

@@ -1,6 +1,6 @@
 # swaywardgreet
 
-Status: draft (post-refutation). Date: 2026-12-09.
+Status: implemented. Date: 2026-12-09.
 
 ## Problem
 

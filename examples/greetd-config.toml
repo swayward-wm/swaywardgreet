@@ -4,4 +4,6 @@ vt = 1
 
 [default_session]
 command = "swayward -c /etc/swaywardgreet/swayward.kdl"
+# Must be the user your distro's greetd package created: `greeter` on Arch and NixOS, `greetd` on
+# Fedora, `_greetd` on Debian and Ubuntu.
 user = "greeter"

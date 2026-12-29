@@ -50,7 +50,21 @@ To build locally:
 
 ### Set up with greetd and swayward
 
-1. Copy the example config files from `/usr/share/doc/swaywardgreet/examples/` (or [`examples/`](../examples/) in a source checkout):
+1. Find your greetd user. The examples and this guide call it `greeter`, but the name depends on the distro's greetd package:
+
+   | Distro | User |
+   |---|---|
+   | Arch, NixOS | `greeter` |
+   | Fedora | `greetd` |
+   | Debian, Ubuntu | `_greetd` |
+
+   ```sh
+   getent passwd greeter greetd _greetd    # prints the one that exists
+   ```
+
+   If yours is not `greeter`, change it in the files you install in the next step: `user` in `greetd-config.toml`, the owner and group in `swaywardgreet.tmpfiles.conf`, and `subject.user` in `50-swaywardgreet-power.rules`.
+
+2. Copy the example config files from `/usr/share/doc/swaywardgreet/examples/` (or [`examples/`](../examples/) in a source checkout):
 
    | Example | Install as |
    |---|---|
@@ -69,8 +83,8 @@ To build locally:
    sed -i 's|^include "shared-look.kdl"|include "/etc/swayward/shared-look.kdl"|' /etc/swaywardgreet/config.kdl
    ```
 
-2. Create the state directory: `systemd-tmpfiles --create swaywardgreet.conf`. It holds `state.kdl` (last user and session), is `0700 greeter:greeter`, and the greeter still works if it is unwritable.
-3. Check the config as the `greeter` user would read it, then restart greetd:
+3. Create the state directory: `systemd-tmpfiles --create swaywardgreet.conf`. It holds `state.kdl` (last user and session), is `0700` and owned by the greetd user, and the greeter still works if it is unwritable.
+4. Check the config as the `greeter` user would read it, then restart greetd:
 
    ```sh
    swaywardgreet validate -c /etc/swaywardgreet/config.kdl

@@ -34,7 +34,7 @@ swaywardgreet --preview -c /usr/share/doc/swaywardgreet/examples/config.kdl
 
 ## More
 
-- [Install instructions (APT, Arch Pacman, Fedora Copr, Nix, source)](docs/INSTALL.md)
+- [Install instructions (APT, Arch Pacman, Fedora Copr, Nix, source)](https://github.com/swayward-wm/swaywardgreet/blob/main/docs/INSTALL.md)
 - [Installing, greetd setup, shared themes, keys, power actions and CLI](docs/USING.md)
 - `man swaywardgreet`: options, keys and config nodes
 - [`examples/config.kdl`](examples/config.kdl) and [`examples/shared-look.kdl`](examples/shared-look.kdl)

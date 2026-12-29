@@ -27,8 +27,8 @@ general {
 
 user {
     // Pre-selected user. When set and present, it wins over the remembered user;
-    // remove it to pre-select the last user.
-    default "martintrojer"
+    // leave it out to pre-select the last user.
+    // default "martintrojer"
     remember-last true
     show-users true
     // Allow typing a username that is not in the list (press `e`).
@@ -37,7 +37,7 @@ user {
 
 session {
     // Matches a .desktop file name (or stem) or a custom-session id.
-    default "swayward"
+    // default "swayward"
     remember-last true
     // Omit to search <dir>/wayland-sessions for each entry in $XDG_DATA_DIRS,
     // followed by /usr/local/share/wayland-sessions and /usr/share/wayland-sessions.
@@ -78,7 +78,8 @@ power {
     // confirm-background "#c92a2acc"
     // confirm-border-color "#ff8787"
 
-    // Per-action overrides. A single command argument is split on whitespace; several are argv.
+    // Per-action overrides. A single command argument is split with shell-style quoting; no
+    // shell is run. Several arguments are argv.
     poweroff { confirm true; }
     // poweroff { confirm true; icon "⏻"; label "Power off"; confirm-label "Power off?"; accent "#f38ba8"; }
     // reboot-to-firmware { command "systemctl --no-ask-password reboot --firmware-setup"; }
