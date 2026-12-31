@@ -230,12 +230,11 @@ impl GreetdClient {
     pub fn connect_env(wake: Option<WakeCallback>) -> Result<Self> {
         let sock =
             env::var_os("GREETD_SOCK").context("GREETD_SOCK is not set in the environment")?;
-        Ok(Self::connect(PathBuf::from(sock), wake))
-    }
-
-    /// Connect to a `greetd` Unix socket with the default [`ReconnectPolicy`].
-    pub fn connect(socket_path: PathBuf, wake: Option<WakeCallback>) -> Self {
-        Self::connect_with_policy(socket_path, ReconnectPolicy::default(), wake)
+        Ok(Self::connect_with_policy(
+            PathBuf::from(sock),
+            ReconnectPolicy::default(),
+            wake,
+        ))
     }
 
     /// Connect to a `greetd` Unix socket with an explicit [`ReconnectPolicy`].
@@ -1424,47 +1423,38 @@ impl MockWorker {
         let accepted = !secret.is_empty() && secret.as_str() != self.config.fail_password;
         secret.clear();
 
-        if !self.config.delay.is_zero() {
-            let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                return;
-            }
-            if guard.cancel_gen > cmd_gen {
-                self.handled_cancel_gen = self.handled_cancel_gen.max(guard.cancel_gen);
-                drop(guard);
-                self.emit(GreetdEvent::Cancelled);
-                return;
-            }
-            guard.in_flight = true;
-            // Wake any test waiting via `wait_in_flight`.
-            self.control.cv.notify_all();
-            let (mut guard, _) = self
-                .control
-                .cv
-                .wait_timeout_while(guard, self.config.delay, |s| {
-                    !s.shutdown && s.cancel_gen == cmd_gen
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = false;
-            let cancel_gen = guard.cancel_gen;
-            let shutdown = guard.shutdown;
+        let mut guard = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        if guard.cancel_gen > cmd_gen {
+            self.handled_cancel_gen = self.handled_cancel_gen.max(guard.cancel_gen);
             drop(guard);
+            self.emit(GreetdEvent::Cancelled);
+            return;
+        }
+        guard.in_flight = true;
+        // Wake any test waiting via `wait_in_flight`.
+        self.control.cv.notify_all();
+        let (mut guard, _) = self
+            .control
+            .cv
+            .wait_timeout_while(guard, self.config.delay, |s| {
+                !s.shutdown && s.cancel_gen == cmd_gen
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.in_flight = false;
+        let cancel_gen = guard.cancel_gen;
+        let shutdown = guard.shutdown;
+        drop(guard);
 
-            if shutdown {
-                return;
-            }
-            if cancel_gen > cmd_gen {
-                self.handled_cancel_gen = self.handled_cancel_gen.max(cancel_gen);
-                self.emit(GreetdEvent::Cancelled);
-                return;
-            }
-        } else {
-            let cancel_gen = self.control.cancel_gen();
-            if cancel_gen > cmd_gen {
-                self.handled_cancel_gen = self.handled_cancel_gen.max(cancel_gen);
-                self.emit(GreetdEvent::Cancelled);
-                return;
-            }
+        if shutdown {
+            return;
+        }
+        if cancel_gen > cmd_gen {
+            self.handled_cancel_gen = self.handled_cancel_gen.max(cancel_gen);
+            self.emit(GreetdEvent::Cancelled);
+            return;
         }
 
         if accepted {

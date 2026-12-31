@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::validate::{unreadable_reason_below, validate, validate_below, Principal};
@@ -495,8 +495,6 @@ fn broken_config_falls_back_with_banner() {
 #[test]
 fn readability_checks_modes() {
     let d = Dir::new();
-    let me = std::fs::metadata(&d.0).unwrap();
-    let _ = me;
     let stranger = Principal::nobody();
     let f = d.write("pub/file.kdl", "");
     std::fs::set_permissions(d.0.join("pub"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -519,10 +517,10 @@ fn readability_checks_modes() {
         "{why}"
     );
 
-    // The owner (and a group member, with a group-readable file) still can.
+    // The owner can still reach the file.
     let owner = Principal {
         name: "me".into(),
-        uid: std::fs::metadata(&f).unwrap().uid_(),
+        uid: std::fs::metadata(&f).unwrap().uid(),
         gids: vec![],
     };
     assert_eq!(unreadable_reason_below(&f, &owner, Some(&d.0)), None);
@@ -531,15 +529,6 @@ fn readability_checks_modes() {
             .unwrap()
             .contains("resolved")
     );
-}
-
-trait UidExt {
-    fn uid_(&self) -> u32;
-}
-impl UidExt for std::fs::Metadata {
-    fn uid_(&self) -> u32 {
-        std::os::unix::fs::MetadataExt::uid(self)
-    }
 }
 
 #[test]
@@ -552,13 +541,13 @@ fn validate_warns_about_private_includes_and_assets() {
     let stranger = Principal::nobody();
 
     let out = validate_below(&main, &stranger, Some(&d.0));
-    assert!(out.is_ok());
+    assert!(out.error.is_none());
     assert_eq!(out.files.len(), 2);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 
     std::fs::set_permissions(d.0.join("home"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let out = validate_below(&main, &stranger, Some(&d.0));
-    assert!(out.is_ok());
+    assert!(out.error.is_none());
     assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
     assert!(out.warnings[0].contains("look.kdl"));
     assert!(out.warnings[1].contains("wall.png") && out.warnings[1].contains("wallpaper"));
@@ -570,9 +559,10 @@ fn validate_fails_on_parse_error_and_missing_file() {
     let d = Dir::new();
     let bad = d.write("bad.kdl", "nonsense");
     let out = validate(&bad, &Principal::nobody());
-    assert!(!out.is_ok());
     assert!(out.error.unwrap().contains("bad.kdl"));
-    assert!(!validate(&d.0.join("absent.kdl"), &Principal::nobody()).is_ok());
+    assert!(validate(&d.0.join("absent.kdl"), &Principal::nobody())
+        .error
+        .is_some());
 }
 
 #[test]

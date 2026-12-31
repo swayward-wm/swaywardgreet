@@ -125,7 +125,6 @@ def test_wrong_password_then_retry(greet_env):
                     "description": "a session is already being configured",
                 }
             state["configuring"] = True
-            state["attempts"] = state.get("attempts", 0) + 1
             return {
                 "type": "auth_message",
                 "auth_message_type": "secret",
@@ -402,6 +401,21 @@ power {{
     assert not marker.exists(), "--preview must never create power marker file"
 
 
+def permissive_handler(req, _state):
+    kind = req["type"]
+    if kind == "create_session":
+        return {
+            "type": "auth_message",
+            "auth_message_type": "secret",
+            "auth_message": "Password:",
+        }
+    if kind == "post_auth_message_response":
+        return {"type": "success"}
+    if kind == "start_session":
+        return {"type": "success"}
+    return {"type": "error", "error_type": "error", "description": f"unexpected {kind}"}
+
+
 def test_pointer_click_cycles_session(greet_env):
     """Clicking the session pill via headless sway pointer cycles the selected session."""
     user = getpass.getuser()
@@ -409,21 +423,7 @@ def test_pointer_click_cycles_session(greet_env):
     greet_env.write_session("beta.desktop", name="Beta", exec_cmd="/usr/bin/beta-wm")
     conf = greet_env.write_config(default_user=user, default_session="alpha.desktop")
 
-    def handler(req, _state):
-        kind = req["type"]
-        if kind == "create_session":
-            return {
-                "type": "auth_message",
-                "auth_message_type": "secret",
-                "auth_message": "Password:",
-            }
-        if kind == "post_auth_message_response":
-            return {"type": "success"}
-        if kind == "start_session":
-            return {"type": "success"}
-        return {"type": "error", "error_type": "error", "description": f"unexpected {kind}"}
-
-    srv = greet_env.mock_greetd(handler)
+    srv = greet_env.mock_greetd(permissive_handler)
     proc = greet_env.start_greeter(
         config=conf,
         args=("--shell", "layer"),
@@ -470,21 +470,7 @@ def test_multi_output_focus_handoff_and_unplug(greet_env):
     greet_env.write_session("beta.desktop", name="Beta", exec_cmd="/usr/bin/beta-wm")
     conf = greet_env.write_config(default_user=user, default_session="alpha.desktop")
 
-    def handler(req, _state):
-        kind = req["type"]
-        if kind == "create_session":
-            return {
-                "type": "auth_message",
-                "auth_message_type": "secret",
-                "auth_message": "Password:",
-            }
-        if kind == "post_auth_message_response":
-            return {"type": "success"}
-        if kind == "start_session":
-            return {"type": "success"}
-        return {"type": "error", "error_type": "error", "description": f"unexpected {kind}"}
-
-    srv = greet_env.mock_greetd(handler)
+    srv = greet_env.mock_greetd(permissive_handler)
     proc = greet_env.start_greeter(
         config=conf,
         args=("--shell", "layer"),
@@ -697,21 +683,7 @@ def test_malformed_config_renders_error_and_allows_login(greet_env):
     bad_conf = greet_env.path("broken.kdl")
     bad_conf.write_text('general { fail-timeout-ms "not-a-number"; }\n')
 
-    def handler(req, _state):
-        kind = req["type"]
-        if kind == "create_session":
-            return {
-                "type": "auth_message",
-                "auth_message_type": "secret",
-                "auth_message": "Password:",
-            }
-        if kind == "post_auth_message_response":
-            return {"type": "success"}
-        if kind == "start_session":
-            return {"type": "success"}
-        return {"type": "error", "error_type": "error", "description": f"unexpected {kind}"}
-
-    srv = greet_env.mock_greetd(handler)
+    srv = greet_env.mock_greetd(permissive_handler)
     # Pass XDG_DATA_DIRS pointing at greet_env.dir (which contains wayland-sessions/) so fallback
     # session discovery finds our test session even when /usr/share/wayland-sessions is absent.
     proc = greet_env.start_greeter(

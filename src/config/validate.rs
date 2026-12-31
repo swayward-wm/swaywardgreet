@@ -172,13 +172,6 @@ pub struct Outcome {
     pub files: Vec<PathBuf>,
 }
 
-#[cfg(test)]
-impl Outcome {
-    pub fn is_ok(&self) -> bool {
-        self.error.is_none()
-    }
-}
-
 /// Parse `path` with all includes, then check readability of every file and asset by `principal`.
 pub fn validate(path: &Path, principal: &Principal) -> Outcome {
     validate_below(path, principal, None)

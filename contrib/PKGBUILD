@@ -53,12 +53,10 @@ checkdepends=(
 if [ -n "${SWAYWARDGREET_LOCAL:-}" ]; then
   source=()
   sha256sums=()
+  _root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 else
   source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/swaywardgreet-v$_tagver.tar.gz")
   sha256sums=('SKIP')
-fi
-if [ -n "${SWAYWARDGREET_LOCAL:-}" ]; then
-  _root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 fi
 _tree() {
   # GitHub's tag tarball unpacks to <repo>-<tag>; the repository and the package are both

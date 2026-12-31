@@ -48,8 +48,6 @@ class MockGreetdServer:
         self.sock_path = Path(sock_path)
         self.handler = handler
         self.requests: list[dict] = []
-        self.responses: list[dict] = []
-        self.disconnects: int = 0
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -91,17 +89,11 @@ class MockGreetdServer:
                         write_frame(conn, resp)
                     except OSError:
                         break
-                    with self._cond:
-                        self.responses.append(resp)
-                        self._cond.notify_all()
             finally:
                 try:
                     conn.close()
                 except OSError:
                     pass
-                with self._cond:
-                    self.disconnects += 1
-                    self._cond.notify_all()
 
     def wait_for(self, predicate, timeout: float = 10.0) -> list[dict]:
         """Wait until `predicate(list(self.requests))` is truthy, returning the requests."""
@@ -113,17 +105,6 @@ class MockGreetdServer:
                 f"timed out after {timeout:.1f}s waiting for greetd requests; got: {reqs!r}"
             )
         return reqs
-
-    def wait_for_response(self, predicate, timeout: float = 10.0) -> list[dict]:
-        """Wait until `predicate(list(self.responses))` is truthy (recorded after write_frame)."""
-        with self._cond:
-            ok = self._cond.wait_for(lambda: predicate(list(self.responses)), timeout=timeout)
-            resps = list(self.responses)
-        if not ok:
-            raise AssertionError(
-                f"timed out after {timeout:.1f}s waiting for greetd responses; got: {resps!r}"
-            )
-        return resps
 
     def close(self) -> None:
         self._stop.set()
