@@ -452,7 +452,7 @@ impl ControlsRenderer {
                 CornerRadius::from((style.effective_menu_rounding() - 4.0).max(4.0) as f32);
             let item_hpad = (style.padding * 1.25).max(10.0);
             let selected_idx = state.dropdown_selected_index(dd.kind);
-            for (i, &rect) in dd.items.iter().enumerate() {
+            for (i, rect) in dd.visible_items() {
                 let Some(ctrl) = self.dropdown_items.get_mut(i) else {
                     break;
                 };

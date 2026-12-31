@@ -187,6 +187,9 @@ pub struct GreeterState {
     pub hover: Option<HoverTarget>,
     pub open_dropdown: Option<DropdownKind>,
     pub dropdown_highlight: usize,
+    /// Index of the first item shown in an open dropdown popup that is too tall for the
+    /// viewport. The layout clamps this and always keeps `dropdown_highlight` in view.
+    pub dropdown_scroll: usize,
     pub input_mode: InputMode,
     password: SecretBuf,
     pub visible_buf: String,
@@ -298,6 +301,7 @@ impl GreeterState {
             hover: None,
             open_dropdown: None,
             dropdown_highlight: 0,
+            dropdown_scroll: 0,
             input_mode,
             password: SecretBuf::new(),
             visible_buf: String::new(),
@@ -885,6 +889,7 @@ impl GreeterState {
             .dropdown_selected_index(kind)
             .unwrap_or(0)
             .min(count.saturating_sub(1));
+        self.dropdown_scroll = 0;
         self.focus = match kind {
             DropdownKind::User => FocusTarget::UserPill,
             DropdownKind::Session => FocusTarget::SessionPill,
@@ -895,6 +900,7 @@ impl GreeterState {
     /// Select item `idx` from an open dropdown and close the popup.
     pub fn select_dropdown_item(&mut self, kind: DropdownKind, idx: usize) -> UiAction {
         self.open_dropdown = None;
+        self.dropdown_scroll = 0;
         self.hover = None;
         self.pending_power_confirm = None;
         match kind {
@@ -1296,6 +1302,7 @@ impl GreeterState {
             self.open_dropdown = None;
             return UiAction::Redraw;
         }
+        self.dropdown_highlight = self.dropdown_highlight.min(count - 1);
         match keysym {
             Keysym::Up | Keysym::Left => {
                 self.dropdown_highlight = (self.dropdown_highlight + count - 1) % count;

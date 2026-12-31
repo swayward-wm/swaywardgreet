@@ -14,6 +14,9 @@ use crate::ui::state::{power_kind_from_action, DropdownKind, GreeterState, UiAct
 /// Margin between banners and viewport edges (logical px).
 pub const EDGE_MARGIN: f64 = 24.0;
 
+/// Minimum height of a dropdown row (logical px) on viewports that can afford it.
+pub const MIN_ROW_H: f64 = 32.0;
+
 /// Width reserved for the selector chevron, including the gap before it, scaled to font size.
 pub fn selector_chevron_slot(style: &SelectorStyle) -> f64 {
     if style.chevron.is_empty() {
@@ -57,11 +60,61 @@ pub enum HitTarget {
 }
 
 /// Logical geometry of an open selector dropdown popup.
+///
+/// The panel height is clamped to the viewport, so a list that is taller than the screen is
+/// shown as a scrolled window: `items` holds only the rectangles that are actually visible and
+/// clickable, starting at item index [`DropdownLayout::first_visible`] of the full list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DropdownLayout {
     pub kind: DropdownKind,
     pub panel: Rectangle<f64, Logical>,
+    /// Index into the full item list of the first rectangle in `items`.
+    pub first_visible: usize,
+    /// Number of items in the full list, including the ones scrolled out of view.
+    pub total_items: usize,
+    /// Rectangles of the visible items, in list order starting at `first_visible`.
     pub items: Vec<Rectangle<f64, Logical>>,
+    /// Height of every row in the *full* list, including rows scrolled out of view.
+    row_heights: Vec<f64>,
+    /// Vertical gap between two consecutive rows.
+    row_gap: f64,
+    /// Height available for rows inside the panel (panel height minus vertical padding).
+    content_h: f64,
+}
+
+impl DropdownLayout {
+    /// Visible rectangles paired with their index in the full item list.
+    pub fn visible_items(
+        &self,
+    ) -> impl Iterator<Item = (usize, Rectangle<f64, Logical>)> + use<'_> {
+        let first = self.first_visible;
+        self.items
+            .iter()
+            .enumerate()
+            .map(move |(i, r)| (first + i, *r))
+    }
+
+    /// Whether part of the list is scrolled out of view.
+    pub fn is_scrollable(&self) -> bool {
+        self.items.len() < self.total_items
+    }
+
+    /// Number of rows that would actually be visible if the window started at `start`.
+    ///
+    /// Computed from the real row heights, so it stays correct when rows differ in height.
+    pub fn visible_count_at(&self, start: usize) -> usize {
+        if start >= self.total_items {
+            return 0;
+        }
+        visible_count_from(&self.row_heights, start, self.content_h, self.row_gap)
+    }
+
+    /// Largest valid scroll offset: the first index whose remaining items all fit.
+    pub fn max_first_visible(&self) -> usize {
+        (0..self.total_items)
+            .find(|&s| self.visible_count_at(s) >= self.total_items - s)
+            .unwrap_or(0)
+    }
 }
 
 /// Cursor shape hint for `wp-cursor-shape-v1` (or `wl_cursor_theme` fallback).
@@ -151,6 +204,8 @@ impl ControlsLayout {
                 &state.dropdown_items(kind),
                 &measured.dropdown_items,
                 viewport,
+                state.dropdown_scroll,
+                state.dropdown_highlight,
             )
         });
 
@@ -231,9 +286,9 @@ impl ControlsLayout {
         }
         // Open dropdown popup floats above pills and power buttons.
         if let Some(ref dd) = self.dropdown {
-            for (i, rect) in dd.items.iter().enumerate() {
-                if rect_contains(*rect, point) {
-                    return Some(HitTarget::DropdownItem(dd.kind, i));
+            for (idx, rect) in dd.visible_items() {
+                if rect_contains(rect, point) {
+                    return Some(HitTarget::DropdownItem(dd.kind, idx));
                 }
             }
             if rect_contains(dd.panel, point) {
@@ -316,12 +371,63 @@ impl GreeterState {
         if delta == 0.0 || !delta.is_finite() {
             return UiAction::None;
         }
-        let step = if delta > 0.0 { 1 } else { -1 };
+        // A multi-detent wheel event carries its full magnitude, so one event moves that many
+        // rows instead of a single one.
+        let step = delta.round().clamp(-1024.0, 1024.0) as i32;
+        let step = match step {
+            0 if delta > 0.0 => 1,
+            0 => -1,
+            s => s,
+        };
         match layout.hit_test(point) {
-            Some(HitTarget::UserPill) => self.cycle_user(step),
+            Some(HitTarget::UserPill) => {
+                // Step one detent at a time so Escape-restore snapshots match single-detent
+                // cycling when crossing into manual-username entry.
+                let mut action = UiAction::None;
+                for _ in 0..step.unsigned_abs() {
+                    let a = self.cycle_user(step.signum());
+                    if !matches!(a, UiAction::None) {
+                        action = a;
+                    }
+                }
+                action
+            }
             Some(HitTarget::SessionPill) => self.cycle_session(step),
+            Some(HitTarget::DropdownItem(..) | HitTarget::DropdownPanel) => match layout.dropdown {
+                Some(ref dd) => self.scroll_dropdown(dd, step),
+                None => UiAction::None,
+            },
             _ => UiAction::None,
         }
+    }
+
+    /// Scroll an open dropdown popup by one item (`step > 0` scrolls towards the end).
+    ///
+    /// The keyboard highlight is pulled into the new window so that the layout, which always
+    /// keeps the highlight visible, does not immediately scroll back.
+    pub fn scroll_dropdown(&mut self, dd: &DropdownLayout, step: i32) -> UiAction {
+        if !dd.is_scrollable() {
+            return UiAction::None;
+        }
+        let max_first = dd.max_first_visible();
+        let current = dd.first_visible.min(max_first);
+        let next = current.saturating_add_signed(step as isize).min(max_first);
+        if next == current {
+            return UiAction::None;
+        }
+        self.dropdown_scroll = next;
+        // Clamp the highlight into the *destination* window: with variable row heights the new
+        // window can hold a different number of rows than the current one, and clamping against
+        // the stale count makes the layout scroll straight back (scrolling up gets stuck).
+        let last = next + dd.visible_count_at(next).saturating_sub(1);
+        self.dropdown_highlight = self.dropdown_highlight.clamp(next, last);
+        if matches!(
+            self.hover,
+            Some(crate::ui::state::HoverTarget::DropdownItem(..))
+        ) {
+            self.hover = None;
+        }
+        UiAction::Redraw
     }
 }
 
@@ -369,6 +475,23 @@ fn place_pill(
     Rectangle::new(loc, size)
 }
 
+/// Number of consecutive items starting at `start` that fit into `avail_h` (at least one, so a
+/// viewport too short for a single row still shows the highlighted entry).
+fn visible_count_from(row_heights: &[f64], start: usize, avail_h: f64, gap: f64) -> usize {
+    let mut used = 0.0;
+    let mut n = 0usize;
+    for &h in &row_heights[start..] {
+        let next = if n == 0 { h } else { used + gap + h };
+        if n > 0 && next > avail_h {
+            break;
+        }
+        used = next;
+        n += 1;
+    }
+    n.max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn layout_dropdown(
     kind: DropdownKind,
     anchor: Rectangle<f64, Logical>,
@@ -376,11 +499,13 @@ fn layout_dropdown(
     labels: &[String],
     measured: &[Option<Size<f64, Logical>>],
     viewport: Size<f64, Logical>,
+    scroll: usize,
+    highlight: usize,
 ) -> Option<DropdownLayout> {
     if labels.is_empty() {
         return None;
     }
-    let outer_pad = (style.padding * 0.5).clamp(4.0, 12.0);
+    let mut outer_pad = (style.padding * 0.5).clamp(4.0, 12.0);
     let item_hpad = (style.padding * 1.25).max(10.0);
     let item_vpad = (style.padding * 0.55).max(5.0);
     let item_gap = 2.0;
@@ -394,7 +519,10 @@ fn layout_dropdown(
                 .copied()
                 .flatten()
                 .unwrap_or_else(|| estimate_text_size(label, &style.font));
-            Size::from((ts.w + 2.0 * item_hpad, (ts.h + 2.0 * item_vpad).max(32.0)))
+            Size::from((
+                ts.w + 2.0 * item_hpad,
+                (ts.h + 2.0 * item_vpad).max(MIN_ROW_H),
+            ))
         })
         .collect();
 
@@ -404,9 +532,45 @@ fn layout_dropdown(
         .fold(anchor.size.w - 2.0 * outer_pad, f64::max);
     let panel_w = (content_w + 2.0 * outer_pad).min((viewport.w - 2.0 * EDGE_MARGIN).max(112.0));
     let item_w = (panel_w - 2.0 * outer_pad).max(1.0);
-    let panel_h = 2.0 * outer_pad
-        + item_sizes.iter().map(|s| s.h).sum::<f64>()
-        + item_gap * (item_sizes.len().saturating_sub(1) as f64);
+
+    // Clamp the popup to the viewport and scroll instead of emitting rows the pointer can never
+    // reach. The window always contains the keyboard highlight.
+    let count = item_sizes.len();
+
+    // On viewports too short for the edge margins (or even for a single row plus padding) drop
+    // the margins and shrink padding and rows, so the panel and every row it draws still live
+    // inside `[0, viewport.h]` instead of hanging off the bottom.
+    let viewport_h = viewport.h.max(0.0);
+    let vmargin = if viewport_h >= 2.0 * EDGE_MARGIN + MIN_ROW_H {
+        EDGE_MARGIN
+    } else {
+        0.0
+    };
+    let max_panel_h = (viewport_h - 2.0 * vmargin).max(0.0);
+    outer_pad = outer_pad.min(max_panel_h / 4.0);
+    let avail_h = (max_panel_h - 2.0 * outer_pad).max(0.0);
+
+    let mut row_heights: Vec<f64> = item_sizes.iter().map(|s| s.h).collect();
+    // A row taller than the whole content area is squeezed to fit; `visible_count_from` always
+    // keeps at least one row, and that row must not overflow the panel.
+    for h in &mut row_heights {
+        *h = h.min(avail_h);
+    }
+
+    let fit_from = |start: usize| visible_count_from(&row_heights, start, avail_h, item_gap);
+    let max_first = (0..count).find(|&s| fit_from(s) >= count - s).unwrap_or(0);
+    let highlight = highlight.min(count - 1);
+    let mut first = scroll.min(max_first).min(highlight);
+    while first < highlight && highlight >= first + fit_from(first) {
+        first += 1;
+    }
+    let first = first.min(max_first);
+    let visible = &row_heights[first..first + fit_from(first)];
+
+    let panel_h = (2.0 * outer_pad
+        + visible.iter().sum::<f64>()
+        + item_gap * (visible.len().saturating_sub(1) as f64))
+        .min(max_panel_h.max(0.0));
 
     // Center horizontally on the anchor pill, clamped to viewport margins.
     let ideal_x = anchor.loc.x + (anchor.size.w - panel_w) / 2.0;
@@ -416,10 +580,13 @@ fn layout_dropdown(
     // Open downward if there is room; otherwise flip upward above the anchor pill.
     let below_y = anchor.loc.y + anchor.size.h + style.menu_gap;
     let above_y = anchor.loc.y - style.menu_gap - panel_h;
-    let panel_y = if below_y + panel_h <= viewport.h - EDGE_MARGIN || above_y < EDGE_MARGIN {
-        below_y.min((viewport.h - EDGE_MARGIN - panel_h).max(EDGE_MARGIN))
+    // Both edges are clamped: flipping up must not push the panel past the bottom either.
+    let min_y = vmargin;
+    let max_y = (viewport_h - vmargin - panel_h).max(min_y);
+    let panel_y = if below_y + panel_h <= viewport_h - vmargin || above_y < min_y {
+        below_y.clamp(min_y, max_y)
     } else {
-        above_y
+        above_y.clamp(min_y, max_y)
     };
 
     let panel = Rectangle::new(
@@ -427,16 +594,25 @@ fn layout_dropdown(
         Size::from((panel_w, panel_h)),
     );
     let mut y = panel_y + outer_pad;
-    let mut items = Vec::with_capacity(item_sizes.len());
-    for s in item_sizes {
+    let mut items = Vec::with_capacity(visible.len());
+    for &h in visible {
         items.push(Rectangle::new(
             Point::from((panel_x + outer_pad, y)),
-            Size::from((item_w, s.h)),
+            Size::from((item_w, h)),
         ));
-        y += s.h + item_gap;
+        y += h + item_gap;
     }
 
-    Some(DropdownLayout { kind, panel, items })
+    Some(DropdownLayout {
+        kind,
+        panel,
+        first_visible: first,
+        total_items: count,
+        items,
+        row_heights,
+        row_gap: item_gap,
+        content_h: avail_h,
+    })
 }
 
 fn layout_power_bar(
@@ -567,11 +743,13 @@ fn rect_contains(rect: Rectangle<f64, Logical>, pt: Point<f64, Logical>) -> bool
 mod tests {
     use std::path::PathBuf;
 
+    use xkbcommon::xkb::Keysym;
+
     use super::*;
     use crate::power::PowerAction;
     use crate::sessions::Session;
     use crate::state_file::PersistedState;
-    use crate::ui::state::{FocusTarget, InputMode};
+    use crate::ui::state::{FocusTarget, InputMode, KeyModifiers};
     use crate::users::UserEntry;
 
     fn sample_state_and_config() -> (Config, GreeterState) {
@@ -746,6 +924,355 @@ mod tests {
         // Click InputField focuses Input.
         st.on_pointer_click(&layout, input_pt, now);
         assert_eq!(st.focus, FocusTarget::Input);
+    }
+
+    fn many_sessions_state(count: usize) -> (Config, GreeterState) {
+        let cfg = Config::default();
+        let sessions: Vec<Session> = (0..count)
+            .map(|i| Session {
+                id: format!("session-{i}.desktop"),
+                name: format!("Session {i:02}"),
+                cmd: vec![format!("session-{i}")],
+                env: vec![],
+                desktop_names: vec![],
+            })
+            .collect();
+        let st = GreeterState::new(
+            &cfg,
+            &PersistedState::default(),
+            vec![UserEntry {
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                uid: 1000,
+                home: PathBuf::from("/home/alice"),
+                shell: PathBuf::from("/bin/bash"),
+            }],
+            sessions,
+            vec![],
+            None,
+        );
+        (cfg, st)
+    }
+
+    fn assert_panel_inside_viewport(dd: &DropdownLayout, viewport: Size<f64, Logical>) {
+        assert!(
+            dd.panel.loc.y >= EDGE_MARGIN - 1e-9,
+            "panel top {} above margin",
+            dd.panel.loc.y
+        );
+        assert!(
+            dd.panel.loc.y + dd.panel.size.h <= viewport.h - EDGE_MARGIN + 1e-9,
+            "panel bottom {} past viewport {}",
+            dd.panel.loc.y + dd.panel.size.h,
+            viewport.h
+        );
+        for (idx, r) in dd.visible_items() {
+            assert!(
+                r.loc.y >= dd.panel.loc.y - 1e-9
+                    && r.loc.y + r.size.h <= dd.panel.loc.y + dd.panel.size.h + 1e-9,
+                "item {idx} escapes the panel"
+            );
+        }
+    }
+
+    #[test]
+    fn tall_dropdown_is_clamped_and_every_item_reachable_by_scrolling() {
+        let (cfg, mut st) = many_sessions_state(25);
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        st.toggle_dropdown(DropdownKind::Session);
+
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().expect("session dropdown open");
+        assert_eq!(dd.total_items, 25);
+        assert!(
+            dd.is_scrollable(),
+            "25 items must not fit in 720 logical px"
+        );
+        assert!(!dd.items.is_empty());
+        assert_panel_inside_viewport(&dd, viewport);
+
+        // Every visible rectangle hit-tests to its index in the *full* item list.
+        for (idx, r) in dd.visible_items() {
+            assert_eq!(
+                layout.hit_test(center(r)),
+                Some(HitTarget::DropdownItem(DropdownKind::Session, idx))
+            );
+        }
+
+        // Wheel-scrolling down walks the window to the end of the list without ever drawing
+        // outside the viewport, and reaches every item.
+        let mut seen: Vec<bool> = vec![false; 25];
+        let mut layout = layout;
+        for _ in 0..64 {
+            let dd = layout.dropdown.clone().expect("dropdown stays open");
+            assert_panel_inside_viewport(&dd, viewport);
+            for (idx, r) in dd.visible_items() {
+                assert_eq!(
+                    layout.hit_test(center(r)),
+                    Some(HitTarget::DropdownItem(DropdownKind::Session, idx))
+                );
+                seen[idx] = true;
+            }
+            let panel_pt = center(dd.panel);
+            if matches!(st.on_pointer_scroll(&layout, panel_pt, 1.0), UiAction::None) {
+                break;
+            }
+            layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        }
+        assert!(seen.iter().all(|&s| s), "some items were never reachable");
+
+        // At the bottom the last item is visible; scrolling further is a no-op.
+        let dd = layout.dropdown.clone().unwrap();
+        assert_eq!(dd.first_visible + dd.items.len(), 25);
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), 1.0),
+            UiAction::None
+        ));
+
+        // Clicking a scrolled-into-view item selects that very session.
+        let (idx, rect) = dd.visible_items().last().unwrap();
+        st.on_pointer_click(&layout, center(rect), Instant::now());
+        assert_eq!(st.open_dropdown, None);
+        assert_eq!(st.selected_session, Some(idx));
+        assert_eq!(st.session_pill_label(), Some("Session 24"));
+    }
+
+    #[test]
+    fn keyboard_navigation_scrolls_tall_dropdown_to_follow_highlight() {
+        let (cfg, mut st) = many_sessions_state(30);
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        let now = Instant::now();
+        let mods = KeyModifiers::default();
+        st.toggle_dropdown(DropdownKind::Session);
+
+        // Opening starts at the top with the highlight visible.
+        let dd = ControlsLayout::compute(viewport, &cfg, &st, None)
+            .dropdown
+            .expect("dropdown open");
+        assert_eq!(dd.first_visible, 0);
+        assert!(dd.is_scrollable());
+
+        // Walking down the whole list advances the highlight by exactly one row per `Down`
+        // and keeps it inside the visible window.
+        for step in 0..30 {
+            assert_eq!(
+                st.dropdown_highlight, step,
+                "Down #{step} did not advance the highlight"
+            );
+            let dd = ControlsLayout::compute(viewport, &cfg, &st, None)
+                .dropdown
+                .expect("dropdown open");
+            assert_panel_inside_viewport(&dd, viewport);
+            let visible = dd.first_visible..dd.first_visible + dd.items.len();
+            assert!(
+                visible.contains(&st.dropdown_highlight),
+                "step {step}: highlight {} outside visible {visible:?}",
+                st.dropdown_highlight
+            );
+            st.on_key(Keysym::Down, None, mods, now);
+        }
+
+        // Down on the last item wraps to the top and scrolls back up.
+        assert_eq!(st.dropdown_highlight, 0);
+        let dd = ControlsLayout::compute(viewport, &cfg, &st, None)
+            .dropdown
+            .expect("dropdown open");
+        assert_eq!(dd.first_visible, 0);
+
+        // Up from the first item wraps to the last and scrolls to the end of the list.
+        st.on_key(Keysym::Up, None, mods, now);
+        assert_eq!(st.dropdown_highlight, 29);
+        let dd = ControlsLayout::compute(viewport, &cfg, &st, None)
+            .dropdown
+            .expect("dropdown open");
+        assert_panel_inside_viewport(&dd, viewport);
+        assert_eq!(dd.first_visible + dd.items.len(), 30);
+        assert!(dd.visible_items().any(|(i, _)| i == 29));
+    }
+
+    #[test]
+    fn wheel_scroll_pulls_highlight_into_the_new_window() {
+        let (cfg, mut st) = many_sessions_state(25);
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        st.toggle_dropdown(DropdownKind::Session);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+        assert_eq!(st.dropdown_highlight, 0);
+
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), 1.0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.dropdown_scroll, 1);
+        // The highlight followed the window instead of dragging it back to the top.
+        assert_eq!(st.dropdown_highlight, 1);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+        assert_eq!(dd.first_visible, 1);
+
+        // Scrolling back up returns to the top, after which the wheel is a no-op.
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), -1.0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.dropdown_scroll, 0);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), -1.0),
+            UiAction::None
+        ));
+    }
+
+    #[test]
+    fn short_dropdown_shows_every_item_and_ignores_wheel() {
+        let (cfg, mut st) = sample_state_and_config();
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        st.toggle_dropdown(DropdownKind::Session);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+
+        assert_eq!(dd.first_visible, 0);
+        assert_eq!(dd.items.len(), dd.total_items);
+        assert!(!dd.is_scrollable());
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), 1.0),
+            UiAction::None
+        ));
+        assert_eq!(st.dropdown_scroll, 0);
+    }
+
+    #[test]
+    fn tall_dropdown_fits_tiny_viewports() {
+        let (cfg, mut st) = many_sessions_state(40);
+        st.toggle_dropdown(DropdownKind::Session);
+        for h in [40.0_f64, 48.0, 60.0, 80.0, 120.0, 200.0, 400.0, 1440.0] {
+            let viewport = Size::<f64, Logical>::from((800.0, h));
+            let dd = ControlsLayout::compute(viewport, &cfg, &st, None)
+                .dropdown
+                .expect("dropdown open");
+            assert!(!dd.items.is_empty(), "h={h}: no item visible");
+            assert!(
+                dd.panel.size.h <= viewport.h + 1e-9,
+                "h={h}: panel {} exceeds viewport",
+                dd.panel.size.h
+            );
+            assert!(
+                dd.panel.loc.y >= -1e-9,
+                "h={h}: panel top {}",
+                dd.panel.loc.y
+            );
+            assert!(
+                dd.panel.loc.y + dd.panel.size.h <= viewport.h + 1e-9,
+                "h={h}: panel bottom {} past viewport",
+                dd.panel.loc.y + dd.panel.size.h
+            );
+            for (idx, r) in dd.visible_items() {
+                assert!(
+                    r.loc.y >= dd.panel.loc.y - 1e-9
+                        && r.loc.y + r.size.h <= dd.panel.loc.y + dd.panel.size.h + 1e-9,
+                    "h={h}: item {idx} escapes the panel"
+                );
+                assert!(
+                    r.loc.y >= -1e-9 && r.loc.y + r.size.h <= viewport.h + 1e-9,
+                    "h={h}: item {idx} escapes the viewport"
+                );
+            }
+        }
+    }
+
+    /// Build `MeasuredSizes` whose dropdown rows lay out at exactly `heights` logical px.
+    fn measured_rows(cfg: &Config, heights: &[f64]) -> MeasuredSizes {
+        let item_vpad = (cfg.session_selector.padding * 0.55).max(5.0);
+        MeasuredSizes {
+            dropdown_items: heights
+                .iter()
+                .map(|h| Some(Size::<f64, Logical>::from((120.0, h - 2.0 * item_vpad))))
+                .collect(),
+            ..MeasuredSizes::default()
+        }
+    }
+
+    #[test]
+    fn scrolling_up_with_variable_row_heights_is_not_stuck() {
+        let heights = [70.0_f64, 32.0, 32.0, 32.0];
+        let (cfg, mut st) = many_sessions_state(heights.len());
+        let measured = measured_rows(&cfg, &heights);
+        // Content area of exactly 110px: rows {0,1} fit from the top, rows {1,2,3} from index 1.
+        let outer_pad = (cfg.session_selector.padding * 0.5).clamp(4.0, 12.0);
+        let viewport =
+            Size::<f64, Logical>::from((800.0, 110.0 + 2.0 * EDGE_MARGIN + 2.0 * outer_pad));
+        st.toggle_dropdown(DropdownKind::Session);
+
+        let compute = |st: &GreeterState| {
+            ControlsLayout::compute_with_sizes(viewport, &cfg, st, None, &measured)
+        };
+        let dd = compute(&st).dropdown.expect("dropdown open");
+        assert_eq!(dd.first_visible, 0);
+        assert_eq!(dd.items.len(), 2, "tall first row leaves room for two rows");
+
+        // Scroll down to the last page, then highlight the final row.
+        let layout = compute(&st);
+        let dd = layout.dropdown.clone().unwrap();
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), 1.0),
+            UiAction::Redraw
+        ));
+        st.dropdown_highlight = 3;
+        let layout = compute(&st);
+        let dd = layout.dropdown.clone().unwrap();
+        assert_eq!(dd.first_visible, 1);
+        assert_eq!(dd.items.len(), 3);
+
+        // Scrolling back up must actually land on (and stay at) the top window {0,1}: the
+        // highlight has to be clamped against the destination window, not the current one.
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), -1.0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.dropdown_scroll, 0);
+        assert_eq!(
+            st.dropdown_highlight, 1,
+            "highlight must fit window {{0,1}}"
+        );
+        let dd = compute(&st).dropdown.expect("dropdown open");
+        assert_eq!(dd.first_visible, 0, "the list bounced back down");
+        assert_eq!(dd.items.len(), 2);
+        assert!(dd.visible_items().any(|(i, _)| i == 0));
+    }
+
+    #[test]
+    fn multi_detent_wheel_scrolls_by_its_full_delta() {
+        let (cfg, mut st) = many_sessions_state(25);
+        let viewport = Size::<f64, Logical>::from((1280.0, 720.0));
+        st.toggle_dropdown(DropdownKind::Session);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+        assert!(dd.is_scrollable());
+
+        // A single `+3` event advances three rows, not one.
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), 3.0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.dropdown_scroll, 3);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let dd = layout.dropdown.clone().unwrap();
+        assert_eq!(dd.first_visible, 3);
+
+        // And `-3` walks all the way back to the top.
+        assert!(matches!(
+            st.on_pointer_scroll(&layout, center(dd.panel), -3.0),
+            UiAction::Redraw
+        ));
+        assert_eq!(st.dropdown_scroll, 0);
+
+        // Over a pill, a multi-detent event cycles by the same amount.
+        st.toggle_dropdown(DropdownKind::Session);
+        let layout = ControlsLayout::compute(viewport, &cfg, &st, None);
+        let session_pt = center(layout.session_pill.unwrap());
+        st.on_pointer_scroll(&layout, session_pt, 3.0);
+        assert_eq!(st.selected_session, Some(3));
     }
 
     #[test]

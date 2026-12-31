@@ -6,6 +6,10 @@ import struct
 import time
 
 # Linux input-event-codes.h evdev keycodes (XKB keycode = evdev + 8).
+# Upper bound for a single blocking recv on the Wayland socket, so a silent compositor fails
+# the step instead of hanging pytest forever.
+SOCKET_TIMEOUT = 10.0
+
 KEY_ESC = 1
 KEY_1 = 2
 KEY_2 = 3
@@ -251,6 +255,7 @@ class VirtualKeyboard:
     def __init__(self, runtime_dir: str, display: str):
         self._t0 = time.monotonic()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(SOCKET_TIMEOUT)
         self._sock.connect(os.path.join(runtime_dir, display))
         self._next_id = 4
 
@@ -343,13 +348,37 @@ class VirtualKeyboard:
         return int((time.monotonic() - self._t0) * 1000) & 0xFFFFFFFF
 
     def _roundtrip(self) -> None:
+        """Block until the compositor answers wl_display.sync.
+
+        Raises RuntimeError on disconnect or timeout: a lost compositor must never be reported
+        as a successfully delivered input event.
+        """
         cb_id = self._alloc_id()
         self._sock.sendall(_msg(1, 0, struct.pack("=I", cb_id)))
         buf = b""
+        deadline = time.monotonic() + SOCKET_TIMEOUT
         while True:
-            chunk = self._sock.recv(4096)
+            # Bound every recv by the time left on the overall deadline, so a compositor that
+            # dribbles unrelated events can never stretch the wait past SOCKET_TIMEOUT.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"virtual keyboard: no wl_display.sync reply within {SOCKET_TIMEOUT}s"
+                )
+            try:
+                self._sock.settimeout(remaining)
+                chunk = self._sock.recv(4096)
+            except TimeoutError as exc:
+                raise RuntimeError(
+                    f"virtual keyboard: no wl_display.sync reply within {SOCKET_TIMEOUT}s"
+                ) from exc
+            finally:
+                self._sock.settimeout(SOCKET_TIMEOUT)
             if not chunk:
-                break
+                raise RuntimeError(
+                    "virtual keyboard: compositor closed the Wayland socket before "
+                    "acknowledging the input event"
+                )
             buf += chunk
             while len(buf) >= 8:
                 obj, sz_op = struct.unpack("=II", buf[:8])
