@@ -17,7 +17,7 @@ pub fn default_wayland_dirs_from(xdg_data_dirs: Option<&OsStr>) -> Vec<PathBuf> 
     let mut seen = HashSet::new();
     if let Some(raw) = xdg_data_dirs {
         for base in std::env::split_paths(raw) {
-            if base.as_os_str().is_empty() || !base.is_absolute() {
+            if !base.is_absolute() {
                 continue;
             }
             let dir = base.join("wayland-sessions");
@@ -233,7 +233,6 @@ pub fn tokenize_exec(s: &str) -> Option<Vec<String>> {
                 if active && !(only_codes && cur.is_empty()) {
                     args.push(std::mem::take(&mut cur));
                 }
-                cur.clear();
                 active = false;
                 only_codes = true;
             }

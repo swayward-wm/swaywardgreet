@@ -1178,54 +1178,31 @@ impl App {
             tracing::error!("cannot create EGL surface for output: {err:#}");
             return;
         }
-        self.draw_surface(index);
+        self.draw_surfaces(Some(index));
         self.reschedule_timer();
-    }
-
-    fn draw_surface(&mut self, index: usize) {
-        if self.exit.is_some() {
-            return;
-        }
-        self.fade.tick_clock();
-        let (time, _) = local_time_and_next_minute();
-        let active = self
-            .active_output
-            .is_active(self.surfaces[index].surface_id());
-        let opacity = self.fade.opacity();
-        let clock = self.fade.clock();
-        match self.surfaces[index].draw(
-            &mut self.gpu,
-            &self.config,
-            &self.images,
-            &self.state,
-            clock,
-            opacity,
-            time,
-            active,
-        ) {
-            Ok(true) => {
-                // e2e sync marker (tests/e2e/conftest.py); keep in sync.
-                tracing::debug!(
-                    "surface frame swapped: id={}",
-                    self.surfaces[index].surface_id()
-                );
-            }
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!("error drawing surface: {err:#}");
-            }
-        }
     }
 
     fn draw_all(&mut self) {
         if self.exit.is_some() {
             return;
         }
+        self.draw_surfaces(None);
+        self.reschedule_timer();
+    }
+
+    fn draw_surfaces(&mut self, index: Option<usize>) {
+        if self.exit.is_some() {
+            return;
+        }
         self.fade.tick_clock();
         let (time, _) = local_time_and_next_minute();
         let opacity = self.fade.opacity();
         let clock = self.fade.clock();
-        for surface in &mut self.surfaces {
+        let surfaces = match index {
+            Some(index) => std::slice::from_mut(&mut self.surfaces[index]),
+            None => &mut self.surfaces,
+        };
+        for surface in surfaces {
             let active = self.active_output.is_active(surface.surface_id());
             match surface.draw(
                 &mut self.gpu,
@@ -1247,7 +1224,6 @@ impl App {
                 }
             }
         }
-        self.reschedule_timer();
     }
 
     fn needs_anim_frames(&self) -> bool {

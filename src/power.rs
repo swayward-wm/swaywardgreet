@@ -503,10 +503,6 @@ mod tests {
         }
     }
 
-    fn sv(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn labels() {
         assert_eq!(PowerAction::RebootToFirmware.label(), "UEFI / BIOS");
@@ -774,21 +770,18 @@ mod tests {
             );
         };
 
+        let write_success = |bin: &Path, log: &Path, name: &str| {
+            write_script(
+                bin,
+                name,
+                &format!("#!/bin/sh\necho {name} >> \"{}\"\nexit 0\n", log.display()),
+            );
+        };
+
         // 1. Missing first binary (systemctl absent) falls back to busctl and stops.
         run_case("missing_first", &|bin, log| {
-            write_script(
-                bin,
-                "busctl",
-                &format!("#!/bin/sh\necho busctl >> \"{}\"\nexit 0\n", log.display()),
-            );
-            write_script(
-                bin,
-                "loginctl",
-                &format!(
-                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
-                    log.display()
-                ),
-            );
+            write_success(bin, log, "busctl");
+            write_success(bin, log, "loginctl");
         });
 
         // 2. Non-ENOENT failure (policy denial) does NOT fall through to busctl or loginctl.
@@ -801,19 +794,8 @@ mod tests {
                     log.display()
                 ),
             );
-            write_script(
-                bin,
-                "busctl",
-                &format!("#!/bin/sh\necho busctl >> \"{}\"\nexit 0\n", log.display()),
-            );
-            write_script(
-                bin,
-                "loginctl",
-                &format!(
-                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
-                    log.display()
-                ),
-            );
+            write_success(bin, log, "busctl");
+            write_success(bin, log, "loginctl");
         });
 
         // 3. Firmware reboot: step 1 succeeds, step 2 fails -> never invokes loginctl.
@@ -838,14 +820,7 @@ mod tests {
                     log.display()
                 ),
             );
-            write_script(
-                bin,
-                "loginctl",
-                &format!(
-                    "#!/bin/sh\necho loginctl >> \"{}\"\nexit 0\n",
-                    log.display()
-                ),
-            );
+            write_success(bin, log, "loginctl");
         });
     }
 

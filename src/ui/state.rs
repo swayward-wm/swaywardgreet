@@ -928,17 +928,7 @@ impl GreeterState {
                     self.input_mode = InputMode::Password;
                     self.focus = FocusTarget::Input;
                     if changed || had_active_pam {
-                        self.password.clear();
-                        self.clear_at = None;
-                        self.pending_eager_prefill = false;
-                        self.awaiting_prompt_answer = false;
-                        self.clear_transient_banners();
-                        self.prompt = None;
-                        self.auth = AuthState::Idle;
-                        self.auth_idle_at = None;
-                        return UiAction::UserChanged {
-                            username: self.users[idx].username.clone(),
-                        };
+                        return self.reset_auth_for_user(idx);
                     }
                     UiAction::Redraw
                 } else if idx == n_users && self.allow_manual {
@@ -947,6 +937,20 @@ impl GreeterState {
                     UiAction::Redraw
                 }
             }
+        }
+    }
+
+    fn reset_auth_for_user(&mut self, idx: usize) -> UiAction {
+        self.password.clear();
+        self.clear_at = None;
+        self.pending_eager_prefill = false;
+        self.awaiting_prompt_answer = false;
+        self.clear_transient_banners();
+        self.prompt = None;
+        self.auth = AuthState::Idle;
+        self.auth_idle_at = None;
+        UiAction::UserChanged {
+            username: self.users[idx].username.clone(),
         }
     }
 
@@ -963,10 +967,7 @@ impl GreeterState {
             if self.user_pill_is_editing() {
                 return UiAction::None;
             }
-            if self.allow_manual {
-                return self.enter_manual_username();
-            }
-            return UiAction::None;
+            return self.enter_manual_username();
         }
 
         let total_slots = n_users + usize::from(self.allow_manual);
@@ -990,17 +991,7 @@ impl GreeterState {
                 self.input_mode = InputMode::Password;
             }
             if changed || had_active_pam {
-                self.password.clear();
-                self.clear_at = None;
-                self.pending_eager_prefill = false;
-                self.awaiting_prompt_answer = false;
-                self.clear_transient_banners();
-                self.prompt = None;
-                self.auth = AuthState::Idle;
-                self.auth_idle_at = None;
-                return UiAction::UserChanged {
-                    username: self.users[next_slot].username.clone(),
-                };
+                return self.reset_auth_for_user(next_slot);
             }
             UiAction::Redraw
         } else {
@@ -1137,13 +1128,17 @@ impl GreeterState {
         if trimmed.is_empty() {
             return UiAction::None;
         }
+        self.focus = FocusTarget::Input;
+        self.apply_manual_username(trimmed)
+    }
+
+    fn apply_manual_username(&mut self, trimmed: String) -> UiAction {
         self.selected_user = None;
         self.manual_username = Some(trimmed.clone());
         self.previous_user_before_manual = None;
         self.visible_buf.clear();
         self.password.clear();
         self.input_mode = InputMode::Password;
-        self.focus = FocusTarget::Input;
         self.input_state = InputState::Idle;
         self.input_idle_at = None;
         self.clear_at = None;
@@ -1154,20 +1149,11 @@ impl GreeterState {
         if self.input_mode != InputMode::ManualUsername {
             return None;
         }
-        if !self.visible_buf.trim().is_empty() {
-            let trimmed = self.visible_buf.trim().to_owned();
-            self.selected_user = None;
-            self.manual_username = Some(trimmed.clone());
-            self.previous_user_before_manual = None;
-            self.visible_buf.clear();
-            self.password.clear();
-            self.input_mode = InputMode::Password;
-            self.input_state = InputState::Idle;
-            self.input_idle_at = None;
-            self.clear_at = None;
-            Some(UiAction::UserChanged { username: trimmed })
-        } else {
+        let trimmed = self.visible_buf.trim();
+        if trimmed.is_empty() {
             self.cancel_manual_username()
+        } else {
+            Some(self.apply_manual_username(trimmed.to_owned()))
         }
     }
 

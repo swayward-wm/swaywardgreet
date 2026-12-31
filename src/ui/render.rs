@@ -147,10 +147,6 @@ pub struct ControlsRenderer {
 }
 
 impl ControlsRenderer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Update cached textures, compute the exact logical [`ControlsLayout`] using Pango-measured
     /// text sizes, and emit all control elements in back-to-front order for
     /// `swayward_ui::canvas::Frame::extra_elements`.
@@ -275,48 +271,35 @@ impl ControlsRenderer {
                     TextAlign::Center,
                     scale,
                 );
-                ctrl.extra.clear();
                 power_confirm_texts.push(ctrl.text.logical_size());
                 power_texts.push(None);
             } else {
                 let text = p.idle_display_text(kind);
                 ctrl.text
                     .update(renderer, &text, &p.font, fg, TextAlign::Center, scale);
-                ctrl.extra.clear();
                 power_texts.push(ctrl.text.logical_size());
                 power_confirm_texts.push(None);
             }
         }
 
-        let error_text = if let Some(msg) = state.effective_error_banner() {
-            self.error_banner.text.update(
-                renderer,
-                msg,
-                BANNER_FONT,
-                banner_text_color(),
-                TextAlign::Center,
-                scale,
-            );
-            self.error_banner.text.logical_size()
-        } else {
-            self.error_banner.text.clear();
-            None
+        let mut measure_banner = |cache: &mut CachedControl, msg: Option<&str>| {
+            if let Some(msg) = msg {
+                cache.text.update(
+                    renderer,
+                    msg,
+                    BANNER_FONT,
+                    banner_text_color(),
+                    TextAlign::Center,
+                    scale,
+                );
+                cache.text.logical_size()
+            } else {
+                cache.text.clear();
+                None
+            }
         };
-
-        let status_text = if let Some(msg) = state.status_banner.as_deref() {
-            self.status_banner.text.update(
-                renderer,
-                msg,
-                BANNER_FONT,
-                banner_text_color(),
-                TextAlign::Center,
-                scale,
-            );
-            self.status_banner.text.logical_size()
-        } else {
-            self.status_banner.text.clear();
-            None
-        };
+        let error_text = measure_banner(&mut self.error_banner, state.effective_error_banner());
+        let status_text = measure_banner(&mut self.status_banner, state.status_banner.as_deref());
 
         MeasuredSizes {
             user_text,
@@ -527,24 +510,24 @@ impl ControlsRenderer {
     }
 }
 
-#[allow(clippy::field_reassign_with_default)]
 fn button_shadow() -> Shadow {
-    let mut shadow = Shadow::default();
-    shadow.on = true;
-    shadow.softness = 8.0;
-    shadow.spread = 0.0;
-    shadow.color = Color::from_rgba8_unpremul(0x11, 0x11, 0x1b, 0x88);
-    shadow
+    Shadow {
+        on: true,
+        softness: 8.0,
+        spread: 0.0,
+        color: Color::from_rgba8_unpremul(0x11, 0x11, 0x1b, 0x88),
+        ..Shadow::default()
+    }
 }
 
-#[allow(clippy::field_reassign_with_default)]
 fn pill_shadow() -> Shadow {
-    let mut shadow = Shadow::default();
-    shadow.on = true;
-    shadow.softness = 16.0;
-    shadow.spread = 2.0;
-    shadow.color = Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0xe6);
-    shadow
+    Shadow {
+        on: true,
+        softness: 16.0,
+        spread: 2.0,
+        color: Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0xe6),
+        ..Shadow::default()
+    }
 }
 
 fn push_text(
@@ -799,20 +782,16 @@ fn draw_box_with_text(
     scale: f64,
     out: &mut Vec<LockElement>,
 ) {
-    let mut push = |e: shape::Element| out.push(e.into());
-    ctrl.box_el.render(
+    draw_shape(
         renderer,
-        shape::Params {
-            size: rect.size,
-            fill: Some(fill),
-            border,
-            radius,
-            shadow: Shadow::default(),
-            scale,
-            alpha: 1.0,
-        },
-        rect.loc,
-        &mut push,
+        &mut ctrl.box_el,
+        rect,
+        fill,
+        border,
+        radius,
+        scale,
+        Shadow::default(),
+        out,
     );
 
     if let Some(buf) = ctrl.text.texture() {

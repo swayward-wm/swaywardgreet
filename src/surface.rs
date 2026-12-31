@@ -2,7 +2,6 @@
 //! [`swayward_ui::canvas::WidgetCanvas`] and [`crate::ui::render::ControlsRenderer`], plus
 //! multi-monitor active-output tracking.
 
-use smithay::utils::{Physical, Size};
 use smithay_client_toolkit::shell::wlr_layer::{KeyboardInteractivity, LayerSurface};
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shell::WaylandSurface as _;
@@ -55,7 +54,7 @@ impl Surface {
     pub fn new(role: Role) -> Self {
         Self {
             canvas: WidgetCanvas::new(),
-            controls: ControlsRenderer::new(),
+            controls: ControlsRenderer::default(),
             fractional: None,
             role,
             layout: ControlsLayout::default(),
@@ -84,15 +83,10 @@ impl Surface {
         }
     }
 
-    pub fn buffer_size(&self) -> Size<i32, Physical> {
-        self.canvas.buffer_size()
-    }
-
     /// Update `KeyboardInteractivity` on a `wlr-layer-shell-v1` surface and commit if changed.
-    /// Returns `true` if interactivity actually changed.
-    pub fn set_keyboard_exclusive(&mut self, exclusive: bool) -> bool {
+    pub fn set_keyboard_exclusive(&mut self, exclusive: bool) {
         if self.keyboard_exclusive == exclusive {
-            return false;
+            return;
         }
         self.keyboard_exclusive = exclusive;
         if let Role::Layer { layer_surface, .. } = &self.role {
@@ -104,7 +98,6 @@ impl Surface {
             layer_surface.set_keyboard_interactivity(mode);
             layer_surface.wl_surface().commit();
         }
-        true
     }
 
     /// Pick this output's widgets and drop cached widget textures. Called on configure and scale
@@ -118,7 +111,7 @@ impl Surface {
     pub fn ensure_egl(&mut self, gpu: Option<&Gpu>) -> anyhow::Result<()> {
         let wl = self.wl_surface().clone();
         self.canvas.ensure_egl(&wl, gpu)?;
-        let size = self.buffer_size();
+        let size = self.canvas.buffer_size();
         match &self.fractional {
             Some(f) => {
                 tracing::debug!(
@@ -189,10 +182,8 @@ impl Surface {
         let swapped = self.canvas.draw(gpu, frame, images, &mut resolver)?;
         if active {
             layout.input_field = self.canvas.input_field_rect().or(layout.input_field);
-            self.layout = layout;
-        } else {
-            self.layout = ControlsLayout::default();
         }
+        self.layout = layout;
         Ok(swapped)
     }
 }
