@@ -251,15 +251,18 @@ class GreetEnv:
         """Poll until `marker` appears at least `count` times in `log`."""
 
         def check():
-            if proc is not None and proc.poll() is not None:
-                return "exited"
-            text = self.log_text(log)
-            if text.count(marker) >= count:
+            # Check the log before liveness, and re-read it after an observed exit: a process
+            # can write the marker and exit between two polls.
+            if self.log_text(log).count(marker) >= count:
                 return "found"
+            if proc is not None and proc.poll() is not None:
+                return "found" if self.log_text(log).count(marker) >= count else "exited"
             return None
 
         state = poll(check, timeout=timeout)
         text = self.log_text(log)
+        if state != "found" and text.count(marker) >= count:
+            state = "found"
         if state != "found":
             rc = proc.poll() if proc is not None else None
             raise AssertionError(

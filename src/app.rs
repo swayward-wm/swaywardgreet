@@ -2250,15 +2250,15 @@ impl PointerHandler for App {
                         .filter(|s| self.active_output.is_active(s.surface_id()))
                         .map(|s| s.layout.clone());
                     if let Some(layout) = layout {
-                        let delta = f64::from(steps.signum());
-                        for _ in 0..steps.unsigned_abs() {
-                            let action = self.state.on_pointer_scroll(
-                                &layout,
-                                Point::from(event.position),
-                                delta,
-                            );
-                            self.dispatch_ui_action(action);
-                        }
+                        // Deliver the full multi-detent delta in one call: repeating a
+                        // single-step call would re-derive every step from the same stale
+                        // layout and advance only one row.
+                        let action = self.state.on_pointer_scroll(
+                            &layout,
+                            Point::from(event.position),
+                            f64::from(steps),
+                        );
+                        self.dispatch_ui_action(action);
                     }
                 }
                 _ => {}
